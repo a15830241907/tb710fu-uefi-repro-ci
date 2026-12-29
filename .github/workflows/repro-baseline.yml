@@ -1,4 +1,4 @@
-name: UEFI Baseline Reproduction Matrix (12G)
+name: UEFI Baseline Reproduction Matrix 2 (clang versions, exact homebai MU_ROOT)
 
 on:
   workflow_dispatch:
@@ -8,24 +8,35 @@ permissions:
 
 jobs:
   repro:
-    name: Repro ${{ matrix.label }}
+    name: Repro2 ${ matrix.label }
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
-          - label: A_uni_ccd2dc1_homebai
-            uni_ref: ccd2dc1b4e25d518e007812f39ce375164c8cebe
-            mu_root_mode: homebai
-          - label: B_uni_0c1bac3d_homebai
-            uni_ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
-            mu_root_mode: homebai
-          - label: C_uni_ccd2dc1_cipath
-            uni_ref: ccd2dc1b4e25d518e007812f39ce375164c8cebe
-            mu_root_mode: cipath
+          - label: M1_command_v_clang
+            apt_pkgs: "clang lld llvm"
+            llvm_bin: "DEFAULT"
+            uni_ref: "ccd2dc1b4e25d518e007812f39ce375164c8cebe"
+          - label: M2_llvm18_usr_lib
+            apt_pkgs: "clang-18 lld-18 llvm-18"
+            llvm_bin: "/usr/lib/llvm-18/bin"
+            uni_ref: "ccd2dc1b4e25d518e007812f39ce375164c8cebe"
+          - label: M3_llvm16_usr_lib
+            apt_pkgs: "clang-16 lld-16 llvm-16"
+            llvm_bin: "/usr/lib/llvm-16/bin"
+            uni_ref: "ccd2dc1b4e25d518e007812f39ce375164c8cebe"
+          - label: M4_llvm17_usr_lib
+            apt_pkgs: "clang-17 lld-17 llvm-17"
+            llvm_bin: "/usr/lib/llvm-17/bin"
+            uni_ref: "ccd2dc1b4e25d518e007812f39ce375164c8cebe"
+          - label: M5_llvm18_uni_0c1bac3d
+            apt_pkgs: "clang-18 lld-18 llvm-18"
+            llvm_bin: "/usr/lib/llvm-18/bin"
+            uni_ref: "0c1bac3d51a3009dca1708b15a5198f4b43d057a"
     steps:
-      - name: Checkout exact d4a545c unixnu-tb710uefi (clean, NO charging patch)
+      - name: Checkout exact d4a545c unixnu-tb710uefi (baseline, NO charging)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: limingerf/unixnu-tb710uefi
@@ -54,28 +65,17 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: UniXNU/UniXNU
-          ref: ${{ matrix.uni_ref }}
+          ref: ${ matrix.uni_ref }
           path: UniXNU
           persist-credentials: false
 
-      - name: Install base tools (NO apt clang - use official LLVM 17.0.6)
+      - name: Install dependencies
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y nasm acpica-tools uuid-dev build-essential python3-venv xz-utils
+          sudo apt-get install -y ${ matrix.apt_pkgs } nasm acpica-tools uuid-dev build-essential python3-venv
 
-      - name: Install official LLVM 17.0.6 (exact build.sh default version)
-        run: |
-          set -euo pipefail
-          curl -fL --retry 3 -o /tmp/llvm17.tar.xz "https://github.com/llvm/llvm-project/releases/download/llvmorg-17.0.6/clang+llvm-17.0.6-x86_64-linux-gnu-ubuntu-22.04.tar.xz"
-          TOPDIR="$(python3 -c 'import tarfile; tf=tarfile.open("/tmp/llvm17.tar.xz"); m=tf.next(); print(m.name.split("/")[0])')"
-          mkdir -p /tmp/llvm17-extract
-          tar -xf /tmp/llvm17.tar.xz -C /tmp/llvm17-extract
-          mkdir -p "$HOME/clang+llvm-17.0.6-x86_64-linux-gnu-ubuntu-22.04"
-          cp -a "/tmp/llvm17-extract/$TOPDIR/." "$HOME/clang+llvm-17.0.6-x86_64-linux-gnu-ubuntu-22.04/"
-          "$HOME/clang+llvm-17.0.6-x86_64-linux-gnu-ubuntu-22.04/bin/clang" --version
-
-      - name: Wire packages and BaseTools (mirror build-uefi.yml 1:1)
+      - name: Wire DarwinBootPkg, UniXNUPkg & BaseTools
         run: |
           set -euo pipefail
           git -C DarwinBoot apply --verbose "$PWD/unixnu-tb710uefi/Patches/0002-darwinboot-lzma-kernel.patch"
@@ -91,23 +91,23 @@ jobs:
             fi
           done
 
-      - name: Build 12G UEFI with matrix MU_ROOT and LLVM 17.0.6
+
+      - name: Build 12G UEFI with exact MU_ROOT and matrix clang
         run: |
           set -euo pipefail
-          if [ "${{ matrix.mu_root_mode }}" = "homebai" ]; then
-            sudo mkdir -p /home/bai
-            sudo chown -R "$(id -u):$(id -g)" /home/bai
-            sudo mv "$PWD/Mu-Silicium" /home/bai/tb710uefi-ws-b18b9fc
-            MU_ROOT=/home/bai/tb710uefi-ws-b18b9fc
+          sudo mkdir -p /home/bai
+          sudo chown -R "$(id -u):$(id -g)" /home/bai
+          sudo mv "$PWD/Mu-Silicium" /home/bai/tb710uefi-ws-b18b9fc
+          export MU_ROOT=/home/bai/tb710uefi-ws-b18b9fc
+          if [ "${ matrix.llvm_bin }" = "DEFAULT" ]; then
+            export LLVM_BIN="$(dirname "$(command -v clang)")"
           else
-            MU_ROOT="$PWD/Mu-Silicium"
+            export LLVM_BIN="${ matrix.llvm_bin }"
           fi
-          export MU_ROOT
-          export LLVM_BIN="$HOME/clang+llvm-17.0.6-x86_64-linux-gnu-ubuntu-22.04/bin"
           export PATH="$LLVM_BIN:$PATH"
-          echo "=== clang in use ==="
+          echo "LLVM_BIN=$LLVM_BIN"
+          echo "command -v clang: $(command -v clang) -> $(realpath "$(command -v clang)")"
           "$LLVM_BIN/clang" --version
-          echo "=== MU_ROOT=$MU_ROOT ==="
           cd unixnu-tb710uefi
           TB710FU_RAM_GIB=12 bash ./Scripts/build.sh
           sha256sum Artifacts/12gb/SILICIUM_UEFI.fd
@@ -115,7 +115,7 @@ jobs:
       - name: Upload baseline FD
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: repro-12g-${{ matrix.label }}-${{ github.run_id }}
+          name: repro2-12g-${ matrix.label }-${ github.run_id }
           path: |
             unixnu-tb710uefi/Artifacts/12gb/SILICIUM_UEFI.fd
             unixnu-tb710uefi/Artifacts/12gb/SILICIUM_UEFI.fd.sha256
