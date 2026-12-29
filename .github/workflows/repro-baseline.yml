@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   repro:
-    name: Repro2 ${ matrix.label }
+    name: Repro2 ${{ matrix.label }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
@@ -65,7 +65,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: UniXNU/UniXNU
-          ref: ${ matrix.uni_ref }
+          ref: ${{ matrix.uni_ref }}
           path: UniXNU
           persist-credentials: false
 
@@ -73,7 +73,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ${ matrix.apt_pkgs } nasm acpica-tools uuid-dev build-essential python3-venv
+          sudo apt-get install -y ${{ matrix.apt_pkgs }} nasm acpica-tools uuid-dev build-essential python3-venv
 
       - name: Wire DarwinBootPkg, UniXNUPkg & BaseTools
         run: |
@@ -99,10 +99,10 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" /home/bai
           sudo mv "$PWD/Mu-Silicium" /home/bai/tb710uefi-ws-b18b9fc
           export MU_ROOT=/home/bai/tb710uefi-ws-b18b9fc
-          if [ "${ matrix.llvm_bin }" = "DEFAULT" ]; then
+          if [ "${{ matrix.llvm_bin }}" = "DEFAULT" ]; then
             export LLVM_BIN="$(dirname "$(command -v clang)")"
           else
-            export LLVM_BIN="${ matrix.llvm_bin }"
+            export LLVM_BIN="${{ matrix.llvm_bin }}"
           fi
           export PATH="$LLVM_BIN:$PATH"
           echo "LLVM_BIN=$LLVM_BIN"
@@ -115,7 +115,7 @@ jobs:
       - name: Upload baseline FD
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: repro2-12g-${ matrix.label }-${ github.run_id }
+          name: repro2-12g-${{ matrix.label }}-${{ github.run_id }}
           path: |
             unixnu-tb710uefi/Artifacts/12gb/SILICIUM_UEFI.fd
             unixnu-tb710uefi/Artifacts/12gb/SILICIUM_UEFI.fd.sha256
