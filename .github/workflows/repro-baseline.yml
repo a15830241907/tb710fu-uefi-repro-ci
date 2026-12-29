@@ -68,7 +68,7 @@ jobs:
         run: |
           set -euo pipefail
           curl -fL --retry 3 -o /tmp/llvm17.tar.xz "https://github.com/llvm/llvm-project/releases/download/llvmorg-17.0.6/clang+llvm-17.0.6-x86_64-linux-gnu-ubuntu-22.04.tar.xz"
-          TOPDIR="$(tar -tf /tmp/llvm17.tar.xz | head -1 | cut -d/ -f1)"
+          TOPDIR="$(python3 -c 'import tarfile; tf=tarfile.open("/tmp/llvm17.tar.xz"); m=tf.next(); print(m.name.split("/")[0])')"
           mkdir -p /tmp/llvm17-extract
           tar -xf /tmp/llvm17.tar.xz -C /tmp/llvm17-extract
           mkdir -p "$HOME/clang+llvm-17.0.6-x86_64-linux-gnu-ubuntu-22.04"
