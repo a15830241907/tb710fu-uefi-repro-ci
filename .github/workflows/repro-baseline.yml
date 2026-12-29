@@ -1,4 +1,4 @@
-name: UEFI Baseline Reproduction Matrix 2 (clang versions, exact homebai MU_ROOT)
+name: UEFI Baseline Reproduction Matrix 3 (sheng ref + clang versions)
 
 on:
   workflow_dispatch:
@@ -8,33 +8,38 @@ permissions:
 
 jobs:
   repro:
-    name: Repro2 ${{ matrix.label }}
+    name: Repro3 ${{ matrix.label }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - label: M1_command_v_clang
-            apt_pkgs: "clang lld llvm"
-            llvm_bin: "DEFAULT"
-            uni_ref: "ccd2dc1b4e25d518e007812f39ce375164c8cebe"
-          - label: M2_llvm18_usr_lib
-            apt_pkgs: "clang-18 lld-18 llvm-18"
-            llvm_bin: "/usr/lib/llvm-18/bin"
-            uni_ref: "ccd2dc1b4e25d518e007812f39ce375164c8cebe"
-          - label: M3_llvm16_usr_lib
-            apt_pkgs: "clang-16 lld-16 llvm-16"
-            llvm_bin: "/usr/lib/llvm-16/bin"
-            uni_ref: "ccd2dc1b4e25d518e007812f39ce375164c8cebe"
-          - label: M4_llvm17_usr_lib
-            apt_pkgs: "clang-17 lld-17 llvm-17"
-            llvm_bin: "/usr/lib/llvm-17/bin"
-            uni_ref: "ccd2dc1b4e25d518e007812f39ce375164c8cebe"
-          - label: M5_llvm18_uni_0c1bac3d
-            apt_pkgs: "clang-18 lld-18 llvm-18"
-            llvm_bin: "/usr/lib/llvm-18/bin"
-            uni_ref: "0c1bac3d51a3009dca1708b15a5198f4b43d057a"
+          - label: "A_sheng_f8cd5789_clang18_apt"
+            sheng_ref: "f8cd5789f33614fabee0901fbb512b050efbaa58"
+            mode: "apt18"
+            llvm_url: ""
+          - label: "B_sheng_39e7a6ea_clang18_apt"
+            sheng_ref: "39e7a6ea91b80941cdf9e1dafaad7264909c2d06"
+            mode: "apt18"
+            llvm_url: ""
+          - label: "C_sheng_5ab39e04_clang18_apt"
+            sheng_ref: "5ab39e04dc2a06476681588376efde1631f2bb33"
+            mode: "apt18"
+            llvm_url: ""
+          - label: "D_sheng_f8cd5789_official18_1_8"
+            sheng_ref: "f8cd5789f33614fabee0901fbb512b050efbaa58"
+            mode: "tarball"
+            llvm_url: "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang%2Bllvm-18.1.8-x86_64-linux-gnu-ubuntu-18.04.tar.xz"
+          - label: "E_sheng_f8cd5789_official19_1_7"
+            sheng_ref: "f8cd5789f33614fabee0901fbb512b050efbaa58"
+            mode: "tarball"
+            llvm_url: "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-Linux-X64.tar.xz"
+          - label: "F_sheng_f8cd5789_official20_1_8"
+            sheng_ref: "f8cd5789f33614fabee0901fbb512b050efbaa58"
+            mode: "tarball"
+            llvm_url: "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/LLVM-20.1.8-Linux-X64.tar.xz"
+
     steps:
       - name: Checkout exact d4a545c unixnu-tb710uefi (baseline, NO charging)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -44,11 +49,11 @@ jobs:
           path: unixnu-tb710uefi
           persist-credentials: false
 
-      - name: Checkout UniXNU/uefi-sheng (Mu-Silicium)
+      - name: Checkout UniXNU/uefi-sheng (matrix sheng_ref)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: UniXNU/uefi-sheng
-          ref: 66421cb7bb5694843aec8de1ca3d1de4c20cca38
+          ref: ${{ matrix.sheng_ref }}
           submodules: recursive
           path: Mu-Silicium
           persist-credentials: false
@@ -61,11 +66,11 @@ jobs:
           path: DarwinBoot
           persist-credentials: false
 
-      - name: Checkout UniXNU/UniXNU (matrix ref)
+      - name: Checkout UniXNU/UniXNU (ccd2dc1)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: UniXNU/UniXNU
-          ref: ${{ matrix.uni_ref }}
+          ref: ccd2dc1b4e25d518e007812f39ce375164c8cebe
           path: UniXNU
           persist-credentials: false
 
@@ -73,7 +78,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ${{ matrix.apt_pkgs }} nasm acpica-tools uuid-dev build-essential python3-venv
+          sudo apt-get install -y clang-18 lld-18 llvm-18 nasm acpica-tools uuid-dev build-essential python3-venv xz-utils curl
 
       - name: Wire DarwinBootPkg, UniXNUPkg & BaseTools
         run: |
@@ -91,22 +96,24 @@ jobs:
             fi
           done
 
-
-      - name: Build 12G UEFI with exact MU_ROOT and matrix clang
+      - name: Build 12G UEFI (matrix clang and exact MU_ROOT)
         run: |
           set -euo pipefail
+          if [ "${{ matrix.mode }}" = "tarball" ]; then
+            curl -fL --retry 3 -o /tmp/llvm-custom.tar.xz "${{ matrix.llvm_url }}"
+            mkdir -p /tmp/llvm-custom-x
+            tar -xf /tmp/llvm-custom.tar.xz -C /tmp/llvm-custom-x
+            TOPD=$(python3 -c "import os; d='/tmp/llvm-custom-x'; dirs=[x for x in os.listdir(d) if os.path.isdir(os.path.join(d,x))]; assert len(dirs)==1, dirs; print(dirs[0])")
+            export LLVM_BIN="/tmp/llvm-custom-x/$TOPD/bin"
+          else
+            export LLVM_BIN="/usr/lib/llvm-18/bin"
+          fi
           sudo mkdir -p /home/bai
           sudo chown -R "$(id -u):$(id -g)" /home/bai
           sudo mv "$PWD/Mu-Silicium" /home/bai/tb710uefi-ws-b18b9fc
           export MU_ROOT=/home/bai/tb710uefi-ws-b18b9fc
-          if [ "${{ matrix.llvm_bin }}" = "DEFAULT" ]; then
-            export LLVM_BIN="$(dirname "$(command -v clang)")"
-          else
-            export LLVM_BIN="${{ matrix.llvm_bin }}"
-          fi
           export PATH="$LLVM_BIN:$PATH"
           echo "LLVM_BIN=$LLVM_BIN"
-          echo "command -v clang: $(command -v clang) -> $(realpath "$(command -v clang)")"
           "$LLVM_BIN/clang" --version
           cd unixnu-tb710uefi
           TB710FU_RAM_GIB=12 bash ./Scripts/build.sh
@@ -115,7 +122,7 @@ jobs:
       - name: Upload baseline FD
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: repro2-12g-${{ matrix.label }}-${{ github.run_id }}
+          name: repro3-12g-${{ matrix.label }}-${{ github.run_id }}
           path: |
             unixnu-tb710uefi/Artifacts/12gb/SILICIUM_UEFI.fd
             unixnu-tb710uefi/Artifacts/12gb/SILICIUM_UEFI.fd.sha256
