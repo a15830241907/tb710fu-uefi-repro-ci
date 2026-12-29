@@ -69,10 +69,12 @@ jobs:
           if [ "${{ matrix.apply_charging }}" = "1" ]; then
             git -C unixnu-tb710uefi apply "$PATCH"
           fi
-          git -C unixnu-tb710uefi diff --name-only d4a545c4fd46aeadb11ad4abc9573ddc0c5666fd | sort > /tmp/changed_files.txt
+          git -C unixnu-tb710uefi add -A
+          git -C unixnu-tb710uefi diff --cached --name-only d4a545c4fd46aeadb11ad4abc9573ddc0c5666fd | sort > /tmp/changed_files.txt
+          git -C unixnu-tb710uefi diff --cached --numstat d4a545c4fd46aeadb11ad4abc9573ddc0c5666fd | sort > /tmp/numstat.txt
           cat /tmp/changed_files.txt
-          python3 -c "import pathlib; lines=[x for x in pathlib.Path('/tmp/changed_files.txt').read_text().splitlines() if x.strip()]; exp=['Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuFontSdf.h','Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuMenu.c','Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuMenuUi.c','Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuMenuUi.h','Platform/Lenovo/tb710fuPkg/Drivers/Tb710fuBatteryDxe/Tb710fuBatteryDxe.c','Platform/Lenovo/tb710fuPkg/Include/Protocol/Tb710fuBattery.h']; want=exp if '${{ matrix.apply_charging }}'=='1' else []; assert sorted(lines)==sorted(want), (lines, want); print('CHANGED_FILES_ASSERT_OK', len(lines))"
-
+          cat /tmp/numstat.txt
+          python3 -c "import pathlib; lines=[x for x in pathlib.Path('/tmp/changed_files.txt').read_text().splitlines() if x.strip()]; exp=['Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuFontSdf.h','Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuMenu.c','Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuMenuUi.c','Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuMenuUi.h','Platform/Lenovo/tb710fuPkg/Drivers/Tb710fuBatteryDxe/Tb710fuBatteryDxe.c','Platform/Lenovo/tb710fuPkg/Include/Protocol/Tb710fuBattery.h']; want=exp if '${{ matrix.apply_charging }}'=='1' else []; assert sorted(lines)==sorted(want), (lines, want); ns=[tuple(map(int, l.split()[:2])) for l in pathlib.Path('/tmp/numstat.txt').read_text().splitlines() if l.strip()]; print('CHANGED_FILES_ASSERT_OK', len(lines), 'numstat sums=', (sum(a for a,b in ns), sum(b for a,b in ns))) if ns else print('CHANGED_FILES_ASSERT_OK 0'); assert (sum(a for a,b in ns)==26748 and sum(b for a,b in ns)==0) if want else (len(ns)==0)"
       - name: Install dependencies
         run: |
           set -euo pipefail
@@ -112,44 +114,15 @@ jobs:
             ln -sf "$f" "$WRAP/$bn"
           done
           rm -f "$WRAP/clang" "$WRAP/clang++"
+          cp "$GITHUB_WORKSPACE/self_repo/scripts/clang_wrap.sh" "$WRAP/clang"
+          cp "$GITHUB_WORKSPACE/self_repo/scripts/clangxx_wrap.sh" "$WRAP/clang++"
+          chmod 755 "$WRAP/clang" "$WRAP/clang++"
+          export REAL_LLVM_BIN
 
-          cat > "$WRAP/clang" <<WEOF
-          #!/usr/bin/env bash
-          REAL="$REAL_LLVM_BIN/clang"
-          add_defs=0
-          for a in "$@"; do
-            case "$a" in
-              -c|*.c|*.cpp|*.cc) add_defs=1 ;;
-            esac
-          done
-          if [ "$add_defs" -eq 1 ]; then
-            exec "$REAL" "$@" '-D__DATE__="Dec 25 2026"' '-D__TIME__="13:43:46"' -Wno-builtin-macro-redefined -Wno-macro-redefined
-          fi
-          exec "$REAL" "$@"
-          WEOF
-
-          cat > "$WRAP/clang++" <<WEOF2
-          #!/usr/bin/env bash
-          REAL="$REAL_LLVM_BIN/clang++"
-          add_defs=0
-          for a in "$@"; do
-            case "$a" in
-              -c|*.c|*.cpp|*.cc) add_defs=1 ;;
-            esac
-          done
-          if [ "$add_defs" -eq 1 ]; then
-            exec "$REAL" "$@" '-D__DATE__="Dec 25 2026"' '-D__TIME__="13:43:46"' -Wno-builtin-macro-redefined -Wno-macro-redefined
-          fi
-          exec "$REAL" "$@"
-          WEOF2
-
-          python3 -c "import pathlib; p=pathlib.Path('$WRAP/clang'); s=p.read_text(); s='\n'.join(l.strip() if l.startswith('          ') else l for l in s.splitlines())+'\n'; p.write_text(s); p.chmod(0o755); p2=pathlib.Path('$WRAP/clang++'); s2=p2.read_text(); s2='\n'.join(l.strip() if l.startswith('          ') else l for l in s2.splitlines())+'\n'; p2.write_text(s2); p2.chmod(0o755)"
-
-          echo '#include <stdio.h>' > /tmp/t_dt.c
-          echo 'int main(void){printf("%s|%s\n", __DATE__, __TIME__); return 0;}' >> /tmp/t_dt.c
+          echo 'const char*a=__DATE__;const char*b=__TIME__;' > /tmp/t_dt.c
           "$WRAP/clang" -c /tmp/t_dt.c -o /tmp/t_dt.o
-          strings /tmp/t_dt.o | grep -F "Dec 25 2026" | grep -F "13:43:46" || strings /tmp/t_dt.o | grep -F "Dec 25 2026"
-          strings /tmp/t_dt.o | grep -F "13:43:46"
+          grep -a -q -F "Dec 25 2026" /tmp/t_dt.o
+          grep -a -q -F "13:43:46" /tmp/t_dt.o
           echo "WRAPPER_FIXED_TS_VERIFIED"
 
           export LLVM_BIN="$WRAP"
