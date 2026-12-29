@@ -1,0 +1,175 @@
+name: Offchg Pair FixedTS Single-Variable Proof
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Pair ${{ matrix.label }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "BASE_FIXEDTS"
+            apply_charging: "0"
+          - label: "OFFCHG_FIXEDTS"
+            apply_charging: "1"
+
+    steps:
+      - name: Checkout self (patch file)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: self_repo
+          persist-credentials: false
+
+      - name: Checkout exact d4a545c unixnu-tb710uefi baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: limingerf/unixnu-tb710uefi
+          ref: d4a545c4fd46aeadb11ad4abc9573ddc0c5666fd
+          path: unixnu-tb710uefi
+          persist-credentials: false
+
+      - name: Checkout UniXNU/uefi-sheng (f8cd5789)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          submodules: recursive
+          path: Mu-Silicium
+          persist-credentials: false
+
+      - name: Checkout UniXNU/DarwinBoot (65b337aa)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/DarwinBoot
+          ref: 65b337aa6589121f6cea8305eef38aaa5d839146
+          path: DarwinBoot
+          persist-credentials: false
+
+      - name: Checkout UniXNU/UniXNU (ccd2dc1)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: ccd2dc1b4e25d518e007812f39ce375164c8cebe
+          path: UniXNU
+          persist-credentials: false
+
+      - name: Apply and hard-verify exact 6 charging source files (or 0 for baseline)
+        run: |
+          set -euo pipefail
+          PATCH="$GITHUB_WORKSPACE/self_repo/charging_6files.patch"
+          git -C unixnu-tb710uefi apply --check "$PATCH"
+          if [ "${{ matrix.apply_charging }}" = "1" ]; then
+            git -C unixnu-tb710uefi apply "$PATCH"
+          fi
+          git -C unixnu-tb710uefi diff --name-only d4a545c4fd46aeadb11ad4abc9573ddc0c5666fd | sort > /tmp/changed_files.txt
+          cat /tmp/changed_files.txt
+          python3 -c "import pathlib; lines=[x for x in pathlib.Path('/tmp/changed_files.txt').read_text().splitlines() if x.strip()]; exp=['Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuFontSdf.h','Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuMenu.c','Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuMenuUi.c','Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuMenuUi.h','Platform/Lenovo/tb710fuPkg/Drivers/Tb710fuBatteryDxe/Tb710fuBatteryDxe.c','Platform/Lenovo/tb710fuPkg/Include/Protocol/Tb710fuBattery.h']; want=exp if '${{ matrix.apply_charging }}'=='1' else []; assert sorted(lines)==sorted(want), (lines, want); print('CHANGED_FILES_ASSERT_OK', len(lines))"
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 llvm-18 nasm acpica-tools uuid-dev build-essential python3-venv xz-utils curl
+
+      - name: Wire DarwinBootPkg, UniXNUPkg & BaseTools
+        run: |
+          set -euo pipefail
+          git -C DarwinBoot apply --verbose "$PWD/unixnu-tb710uefi/Patches/0002-darwinboot-lzma-kernel.patch"
+          git -C UniXNU apply --verbose "$PWD/unixnu-tb710uefi/Patches/0003-unixnu-menu-tools.patch" "$PWD/unixnu-tb710uefi/Patches/0005-unixnu-skip-second-menu.patch"
+          rm -rf Mu-Silicium/DarwinBootPkg Mu-Silicium/UniXNUPkg
+          cp -a DarwinBoot/DarwinBootPkg Mu-Silicium/DarwinBootPkg
+          cp -a UniXNU/package/UniXNUPkg Mu-Silicium/UniXNUPkg
+          make -C Mu-Silicium/Mu_Basecore/BaseTools/Source/C -j"$(nproc)"
+          mkdir -p Mu-Silicium/Conf
+          for f in target.txt tools_def.txt build_rule.txt; do
+            if [ ! -f "Mu-Silicium/Conf/$f" ]; then
+              cp "Mu-Silicium/Mu_Basecore/BaseTools/Conf/${f%.txt}.template" "Mu-Silicium/Conf/$f"
+            fi
+          done
+
+      - name: Build 12G UEFI (LLVM 19.1.7, fixed DATE/TIME wrapper, exact MU_ROOT)
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -o /tmp/llvm-custom.tar.xz "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-Linux-X64.tar.xz"
+          mkdir -p /tmp/llvm-custom-x
+          tar -xf /tmp/llvm-custom.tar.xz -C /tmp/llvm-custom-x
+          TOPD=$(python3 -c "import os; d='/tmp/llvm-custom-x'; dirs=[x for x in os.listdir(d) if os.path.isdir(os.path.join(d,x))]; assert len(dirs)==1, dirs; print(dirs[0])")
+          export REAL_LLVM_BIN="/tmp/llvm-custom-x/$TOPD/bin"
+          "$REAL_LLVM_BIN/clang" --version
+
+          WRAP=/tmp/llvm-wrap-bin
+          mkdir -p "$WRAP"
+          for f in "$REAL_LLVM_BIN"/*; do
+            bn=$(basename "$f")
+            ln -sf "$f" "$WRAP/$bn"
+          done
+          rm -f "$WRAP/clang" "$WRAP/clang++"
+
+          cat > "$WRAP/clang" <<WEOF
+          #!/usr/bin/env bash
+          REAL="$REAL_LLVM_BIN/clang"
+          add_defs=0
+          for a in "$@"; do
+            case "$a" in
+              -c|*.c|*.cpp|*.cc) add_defs=1 ;;
+            esac
+          done
+          if [ "$add_defs" -eq 1 ]; then
+            exec "$REAL" "$@" '-D__DATE__="Dec 25 2026"' '-D__TIME__="13:43:46"' -Wno-builtin-macro-redefined -Wno-macro-redefined
+          fi
+          exec "$REAL" "$@"
+          WEOF
+
+          cat > "$WRAP/clang++" <<WEOF2
+          #!/usr/bin/env bash
+          REAL="$REAL_LLVM_BIN/clang++"
+          add_defs=0
+          for a in "$@"; do
+            case "$a" in
+              -c|*.c|*.cpp|*.cc) add_defs=1 ;;
+            esac
+          done
+          if [ "$add_defs" -eq 1 ]; then
+            exec "$REAL" "$@" '-D__DATE__="Dec 25 2026"' '-D__TIME__="13:43:46"' -Wno-builtin-macro-redefined -Wno-macro-redefined
+          fi
+          exec "$REAL" "$@"
+          WEOF2
+
+          python3 -c "import pathlib; p=pathlib.Path('$WRAP/clang'); s=p.read_text(); s='\n'.join(l.strip() if l.startswith('          ') else l for l in s.splitlines())+'\n'; p.write_text(s); p.chmod(0o755); p2=pathlib.Path('$WRAP/clang++'); s2=p2.read_text(); s2='\n'.join(l.strip() if l.startswith('          ') else l for l in s2.splitlines())+'\n'; p2.write_text(s2); p2.chmod(0o755)"
+
+          echo '#include <stdio.h>' > /tmp/t_dt.c
+          echo 'int main(void){printf("%s|%s\n", __DATE__, __TIME__); return 0;}' >> /tmp/t_dt.c
+          "$WRAP/clang" -c /tmp/t_dt.c -o /tmp/t_dt.o
+          strings /tmp/t_dt.o | grep -F "Dec 25 2026" | grep -F "13:43:46" || strings /tmp/t_dt.o | grep -F "Dec 25 2026"
+          strings /tmp/t_dt.o | grep -F "13:43:46"
+          echo "WRAPPER_FIXED_TS_VERIFIED"
+
+          export LLVM_BIN="$WRAP"
+          sudo mkdir -p /home/bai
+          sudo chown -R "$(id -u):$(id -g)" /home/bai
+          sudo mv "$PWD/Mu-Silicium" /home/bai/tb710uefi-ws-b18b9fc
+          export MU_ROOT=/home/bai/tb710uefi-ws-b18b9fc
+          export PATH="$LLVM_BIN:$PATH"
+          echo "LLVM_BIN=$LLVM_BIN"
+          "$LLVM_BIN/clang" --version
+          cd unixnu-tb710uefi
+          TB710FU_RAM_GIB=12 bash ./Scripts/build.sh
+          sha256sum Artifacts/12gb/SILICIUM_UEFI.fd
+
+      - name: Upload FD
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: offchgpair-${{ matrix.label }}-${{ github.run_id }}
+          path: |
+            unixnu-tb710uefi/Artifacts/12gb/SILICIUM_UEFI.fd
+            unixnu-tb710uefi/Artifacts/12gb/SILICIUM_UEFI.fd.sha256
+          if-no-files-found: error
+          retention-days: 7
