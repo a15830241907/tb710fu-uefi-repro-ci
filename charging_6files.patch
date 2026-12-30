@@ -25475,35 +25475,20 @@ index 0000000..9acd9cd
 +};
 +#endif
 diff --git a/Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuMenu.c b/Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuMenu.c
-index 9cd8393..de40252 100644
+index 9cd8393..82e267e 100644
 --- a/Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuMenu.c
 +++ b/Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuMenu.c
-@@ -29,6 +29,7 @@
- #include <Library/UefiLib.h>
- 
- #include <Protocol/GraphicsOutput.h>
-+#include <Protocol/SimpleFileSystem.h>
- #include <Protocol/SerialIo.h>
- 
- #include "Library/Tb710fuBootSlotLib.h"
-@@ -1454,6 +1455,549 @@ UpdateSelectionVisual (
+@@ -1454,6 +1454,652 @@ UpdateSelectionVisual (
    }
  }
  
 +
-+//
-+// ------------------------- 关机充电（off-mode charging） -------------------------
-+//
-+// 从 main 分支（65ce106）移植回 legacy/ab-slot-main（A/B 双槽结构）：
-+//   - 通过 SPMI MMIO 只读 PMK8550 SDAM_5/SDAM_6 的 PON 日志，按周期边界
-+//     （最近一次 RESET_TRIGGER 之后的第一个 PON_TRIGGER）判定本次上电是否为充电器插入；
-+//   - 若是充电器上电，则进入 UEFI 关机充电界面（绝不自动启动 macOS/Android）；
-+//   - 短按电源键熄屏、熄屏状态短按点亮；亮屏状态长按电源键 >=2s 冷重启回到双系统菜单；
-+//     开机时按住音量键可跳过充电界面直接进菜单；
-+//   - 拔掉充电器后（输入功率与适配器在位位均确认消失满 6s）执行 PSCI SYSTEM_OFF 真断电。
-+// 安全约束：所有 SPMI/ADC/按键/触摸读取均为只读；不写 SDAM、不写 misc、不改 GPT/槽位。
-+//
 +
++//
++// ------------------------- 关机充电（U-AB A/B 修复版） -------------------------
++// PON 只作提示；ADC5 与在位判定在 Tb710fuBatteryDxe 中按官方比例和 PBS 时序完成；
++// 退出充电回无倒计时交互菜单（不冷重启），确认拔电后执行 PSCI SYSTEM_OFF。
++//
 +#define PONCHG_SPMI_CORE_BASE    0x0C400000U
 +#define PONCHG_SPMI_CONFIG_BASE  0x0C42D000U
 +#define PONCHG_SPMI_OBS_BASE     0x0C440000U
@@ -25673,361 +25658,471 @@ index 9cd8393..de40252 100644
 +  return FALSE;
 +}
 +
++#define OFFCHG_PROMPT_MS            5000U
++#define OFFCHG_TICK_MS              50U
++#define OFFCHG_BL_ON                1400U
++#define OFFCHG_BL_OFF               0U
++#define OFFCHG_DIM_MS               15000U
++#define OFFCHG_LONG_PRESS_MS        2000U
++#define OFFCHG_UNPLUG_CONFIRM_MS    10000U
++
++typedef struct {
++  BOOLEAN  PowerDown;
++  BOOLEAN  PowerPress;
++  BOOLEAN  PowerRelease;
++  BOOLEAN  VolPress;
++  BOOLEAN  TouchDown;
++  BOOLEAN  Tap;
++  INT32    LastX;
++  INT32    LastY;
++} OFFCHG_INPUT;
++
++typedef struct {
++  TB710FU_KEY_STATE  Keys;
++  BOOLEAN            TouchDown;
++  INT32              TouchX;
++  INT32              TouchY;
++} OFFCHG_PREV;
++
 +STATIC
 +VOID
-+OffChgFlushFrame (
-+  IN UINT32  Percent,
-+  IN BOOLEAN Charging,
-+  IN UINT32  PowerMw,
-+  IN UINT32  PhaseMs
++OffChgSetBacklight (
++  IN UINT16  Level
 +  )
 +{
-+  UINTN  Pass;
-+
-+  for (Pass = 0; Pass < 3U; Pass++) {
-+    UiRenderCharger (&mSurface, Percent, Charging, TRUE, PowerMw, FALSE, PhaseMs);
-+    MemoryFence ();
-+    gBS->Stall (20000);
++  if (mPanelPower != NULL) {
++    (VOID)mPanelPower->SetBrightness (mPanelPower, Level);
 +  }
 +}
 +
-+STATIC
-+VOID
-+OffChgFlushBlack (
-+  VOID
-+  )
-+{
-+  UINTN  Bytes = (UINTN)mSurface.Stride * (UINTN)mSurface.Height * sizeof (UINT32);
-+  UINTN  Pass;
-+
-+  for (Pass = 0; Pass < 3U; Pass++) {
-+    ZeroMem (mSurface.Fb, Bytes);
-+    MemoryFence ();
-+    gBS->Stall (20000);
-+  }
-+}
-+
-+STATIC
-+UINT32
-+OffChgVoltagePct (
-+  IN UINT32  Mv
-+  )
-+{
-+  STATIC CONST UINT16  V[12] = { 4350, 4200, 4100, 4000, 3900, 3800, 3750, 3700, 3650, 3600, 3500, 3400 };
-+  STATIC CONST UINT8   P[12] = { 100,  95,   88,   78,   65,   50,   40,   30,   20,   12,   5,    0 };
-+  UINTN  I;
-+
-+  if (Mv >= V[0]) {
-+    return 100U;
-+  }
-+  for (I = 0; I < 11U; I++) {
-+    if ((Mv <= V[I]) && (Mv >= V[I + 1])) {
-+      UINT32  Span = V[I] - V[I + 1];
-+      UINT32  Pos  = Mv - V[I + 1];
-+      return (UINT32)P[I + 1] + (Pos * (UINT32)(P[I] - P[I + 1])) / Span;
-+    }
-+  }
-+  return 0U;
-+}
-+
-+STATIC
-+BOOLEAN
-+OffChgReadBaseline (
-+  OUT UINT32  *BasePct,
-+  OUT UINT32  *BaseMv
-+  )
-+{
-+  EFI_STATUS                       Status;
-+  EFI_HANDLE                      *Handles = NULL;
-+  UINTN                            Count = 0;
-+  UINTN                            Index;
-+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
-+  EFI_FILE_PROTOCOL               *Root;
-+  EFI_FILE_PROTOCOL               *File;
-+  CHAR16                           Path[] = L"\\EFI\\TB710FU\\battery.cap";
-+  CHAR8                            Buf[64];
-+  UINT64                           Size = sizeof (Buf) - 1U;
-+  UINT32                           Cap = 0;
-+  UINT32                           Mv = 0;
-+  UINTN                            Pos = 0;
-+
-+  Status = gBS->LocateHandleBuffer (ByProtocol,
-+                  &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles);
-+  if (EFI_ERROR (Status) || (Count == 0U)) {
-+    return FALSE;
-+  }
-+  for (Index = 0; Index < Count; Index++) {
-+    Status = gBS->HandleProtocol (Handles[Index],
-+                   &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
-+    if (EFI_ERROR (Status)) {
-+      continue;
-+    }
-+    Status = Fs->OpenVolume (Fs, &Root);
-+    if (EFI_ERROR (Status)) {
-+      continue;
-+    }
-+    Status = Root->Open (Root, &File, Path, EFI_FILE_MODE_READ, 0);
-+    if (EFI_ERROR (Status)) {
-+      Root->Close (Root);
-+      continue;
-+    }
-+    Size = sizeof (Buf) - 1U;
-+    Status = File->Read (File, &Size, Buf);
-+    File->Close (File);
-+    Root->Close (Root);
-+    if (EFI_ERROR (Status) || (Size == 0U)) {
-+      return FALSE;
-+    }
-+    Buf[Size] = '\0';
-+    while ((Pos < (UINTN)Size) && (Buf[Pos] >= '0') && (Buf[Pos] <= '9')) {
-+      Cap = Cap * 10U + (UINT32)(Buf[Pos] - '0');
-+      Pos++;
-+    }
-+    while ((Pos < (UINTN)Size) && ((Buf[Pos] < '0') || (Buf[Pos] > '9'))) {
-+      Pos++;
-+    }
-+    while ((Pos < (UINTN)Size) && (Buf[Pos] >= '0') && (Buf[Pos] <= '9')) {
-+      Mv = Mv * 10U + (UINT32)(Buf[Pos] - '0');
-+      Pos++;
-+    }
-+    if ((Cap <= 100U) && (Mv >= 2500U) && (Mv <= 5200U)) {
-+      *BasePct = Cap;
-+      *BaseMv  = Mv;
-+      return TRUE;
-+    }
-+    return FALSE;
-+  }
-+  return FALSE;
-+}
-+
-+STATIC
-+UINT32
-+OffChgBaselinePct (
-+  IN UINT32  BasePct,
-+  IN UINT32  BaseMv,
-+  IN UINT32  CurMv
-+  )
-+{
-+  INT32  Pct = (INT32)BasePct +
-+               (INT32)OffChgVoltagePct (CurMv) -
-+               (INT32)OffChgVoltagePct (BaseMv);
-+
-+  if (Pct < 0) {
-+    return 0U;
-+  }
-+  return (Pct > 100) ? 100U : (UINT32)Pct;
-+}
-+
-+STATIC UINT32   mOffChgMv = 0;
-+STATIC UINT8    mOffChgPercent = 0;
-+STATIC UINT32   mOffChgPowerMw = 0;
-+STATIC BOOLEAN  mOffChgCharging = FALSE;
-+STATIC BOOLEAN  mOffChgFull = FALSE;
-+STATIC BOOLEAN  mOffChgPresent = FALSE;
-+
++/**
++  读取电池与 VBUS 信息到 Info。BatteryGetInfo 即使因电池电压读取失败返回 EFI_NOT_READY，
++  其 VbusMv / VbusValid / AdapterPresent / PowerMw 也已经在返回前刷新；
++  因此这里不依赖返回值，字段自身携带有效性标志（VbusValid）。
++**/
 +STATIC
 +VOID
 +OffChgReadBattery (
-+  VOID
++  OUT TB710FU_BATTERY_INFO  *Info
 +  )
 +{
-+  TB710FU_BATTERY_INFO  Info;
-+  EFI_STATUS            Status;
-+  UINT32                Pwr;
++  ZeroMem (Info, sizeof (*Info));
++  Info->ChargeState = Tb710fuChargeUnknown;
++  Info->VbusValid   = FALSE;
++  if (mBattery != NULL) {
++    (VOID)mBattery->GetInfo (mBattery, Info);
++  }
++}
 +
-+  if (mBattery == NULL) {
-+    return;
-+  }
-+  Status = mBattery->GetInfo (mBattery, &Info);
-+  if (EFI_ERROR (Status)) {
-+    /* 单次读数异常保持上一帧已知状态，绝不据此误判拔电 */
-+    return;
-+  }
-+  mOffChgMv        = Info.VoltageMv;
-+  mOffChgPercent   = Info.Percent;
-+  mOffChgFull      = (Info.ChargeState == Tb710fuChargeFull);
-+  Pwr              = Info.PowerMw;
-+  mOffChgPowerMw   = Pwr;
-+  mOffChgCharging  = (Pwr >= 100U) || (Info.ChargeState == Tb710fuChargeCharging);
-+  /* 只要 USB 输入功率 >100mW 或 PMIC 适配器在位位仍有效，均视为充电器仍在供电。
-+   * 只有两者同时消失（连续多轮确认）才判定拔线，兼顾不误断电、不漏断电。 */
-+  mOffChgPresent   = ((Pwr >= 100U) || Info.AdapterPresent) &&
-+                     (Info.ChargeState != Tb710fuChargeNoAdapter || Pwr >= 100U);
++// 适配器在位：必须成功读到 VBUS 且处于 4000..22000 mV
++STATIC
++BOOLEAN
++OffChgVbusPresent (
++  IN CONST TB710FU_BATTERY_INFO  *Info
++  )
++{
++  return (BOOLEAN)(Info->VbusValid && (Info->VbusMv >= 4000U) && (Info->VbusMv <= 22000U));
++}
++
++// 明确的低 VBUS 证据：必须成功读到 VBUS 且低于 3500 mV（3500..4000 为迟滞区，不计入拔电）
++STATIC
++BOOLEAN
++OffChgVbusLow (
++  IN CONST TB710FU_BATTERY_INFO  *Info
++  )
++{
++  return (BOOLEAN)(Info->VbusValid && (Info->VbusMv < 3500U));
 +}
 +
 +STATIC
-+EFI_STATUS
-+OffChgRunChargerUi (
++VOID
++OffChgPoll (
++  IN OUT OFFCHG_PREV   *Prev,
++  OUT OFFCHG_INPUT     *In
++  )
++{
++  TB710FU_KEY_STATE    K;
++  TB710FU_TOUCH_STATE  T;
++
++  ZeroMem (In, sizeof (*In));
++  ZeroMem (&K, sizeof (K));
++  if ((mKeys != NULL) && !EFI_ERROR (mKeys->Poll (mKeys, &K))) {
++    In->PowerDown    = K.Power;
++    In->PowerPress   = (BOOLEAN)(K.Power && !Prev->Keys.Power);
++    In->PowerRelease = (BOOLEAN)(!K.Power && Prev->Keys.Power);
++    In->VolPress     = (BOOLEAN)((K.VolumeUp && !Prev->Keys.VolumeUp) ||
++                                (K.VolumeDown && !Prev->Keys.VolumeDown));
++    Prev->Keys       = K;
++  } else {
++    In->PowerDown = Prev->Keys.Power;
++  }
++
++  ZeroMem (&T, sizeof (T));
++  if ((mTouch != NULL) && !EFI_ERROR (mTouch->Poll (mTouch, &T))) {
++    In->TouchDown = T.Down;
++    if (T.Down) {
++      Prev->TouchX = (INT32)T.X;
++      Prev->TouchY = (INT32)T.Y;
++      In->LastX    = Prev->TouchX;
++      In->LastY    = Prev->TouchY;
++    } else {
++      In->LastX = Prev->TouchX;
++      In->LastY = Prev->TouchY;
++      In->Tap   = (BOOLEAN)(Prev->TouchDown);
++    }
++    Prev->TouchDown = T.Down;
++  } else {
++    In->TouchDown = Prev->TouchDown;
++    In->LastX     = Prev->TouchX;
++    In->LastY     = Prev->TouchY;
++  }
++}
++
++/**
++  拔线确认断电：与 base ExecuteAction(ACTION_SHUTDOWN) 完全一致的关机序列。
++  永不返回；若硬件忽略关机请求则停在纯黑屏循环，绝不继续跑充电逻辑或放行 OS。
++**/
++STATIC
++VOID
++OffChgPowerOff (
 +  VOID
 +  )
 +{
-+  #define OFFCHG_FRAME_MS      50U
-+  #define OFFCHG_POLL_MS       1500U
-+  #define OFFCHG_TIMEOUT_MS    15000U
-+  #define OFFCHG_LONG_MS       2000U
-+  #define OFFCHG_UNPLUG_MS     6000U
-+  #define OFFCHG_BL_LEVEL      1400U
-+  #define OFFCHG_BL_DIM        1U
-+
-+  UINT32  NowMs = 0;
-+  UINT32  LastPollMs = 0;
-+  UINT32  ScreenOnMs = 0;
-+  UINT32  DisplayPct = 0xFFFFFFFFU;
-+  UINT32  PowerMw = 0;
-+  BOOLEAN LastCharging = FALSE;
-+  BOOLEAN ScreenOn = TRUE;
-+  BOOLEAN LastPower = FALSE;
-+  BOOLEAN ArmLongPress = FALSE;
-+  UINT32  PowerHeldMs = 0;
-+  UINT32  UnplugMs = 0;
-+  BOOLEAN Dirty = TRUE;
-+  UINT32  BasePct = 0;
-+  UINT32  BaseMv = 0;
-+  BOOLEAN HasBase;
-+
-+  SerialPrint ("OFFCHG: A/B-slot UEFI off-mode charging UI active\r\n");
-+  HasBase = OffChgReadBaseline (&BasePct, &BaseMv);
-+  OffChgReadBattery ();
-+  DisplayPct = (mOffChgPercent != 0U || mOffChgMv >= 3400U)
-+    ? (HasBase ? OffChgBaselinePct (BasePct, BaseMv, mOffChgMv) : mOffChgPercent)
-+    : 0U;
-+  PowerMw = mOffChgPowerMw;
-+  LastCharging = mOffChgCharging || mOffChgFull;
-+  OffChgFlushFrame (DisplayPct, LastCharging, PowerMw, 0);
-+  gBS->Stall (60000);
-+  if (mPanelPower != NULL) {
-+    mPanelPower->SetBrightness (mPanelPower, OFFCHG_BL_LEVEL);
++  SerialPrint ("OFFCHG: confirmed unplug >=10s, executing SYSTEM_OFF now\r\n");
++  UiRenderCharger (&mSurface, 0, FALSE, FALSE, 0, FALSE, 0);
++  OffChgSetBacklight (0U);
++  gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
++  (VOID)MenuSmc4 (0x84000008ULL, 0, 0, 0, NULL);
++  for (;;) {
++    gBS->Stall (1000000ULL);
 +  }
-+  gBS->Stall (30000);
-+  OffChgFlushFrame (DisplayPct, LastCharging, PowerMw, 0);
++}
++
++STATIC
++VOID
++OffChgDrawPrompt (
++  IN UINT32  ElapsedMs
++  )
++{
++  CHAR16       Detail[128];
++  UINT32       RemainMs;
++  UINT32       Sec;
++
++  RemainMs = (ElapsedMs < OFFCHG_PROMPT_MS) ? (OFFCHG_PROMPT_MS - ElapsedMs) : 0U;
++  Sec      = (RemainMs + 999U) / 1000U;
++  UnicodeSPrint (Detail, sizeof (Detail),
++                 L"音量键进菜单 · 电源键进充电 · %u秒后自动进充电", Sec);
++  UiRenderConfirm (&mSurface,
++                   L"充电器已连接",
++                   L"是否进入关机充电模式？",
++                   Detail,
++                   FALSE,   // 非危险操作：确认按钮用蓝色高亮而非红色
++                   TRUE);   // 默认高亮右侧“确认执行”
++}
++
++/**
++  判断本次启动是否为“充电器插入冷上电且用户未强制进菜单”：
++  - 开机已按住音量键 -> 跳过；
++  - PON 日志本周期上电原因不是充电器触发白名单 -> 跳过；
++  - 缺少按键或电池协议 -> 跳过。
++  所有路径失败都只回退到原交互菜单，绝不自动关机或卡死。
++**/
++STATIC
++BOOLEAN
++OffChgShouldPrompt (
++  VOID
++  )
++{
++  TB710FU_KEY_STATE  BootKeys;
++  CHAR8              Log[256];
++  BOOLEAN            PonMatch;
++
++  if ((mKeys == NULL) || (mBattery == NULL)) {
++    return FALSE;
++  }
++
++  ZeroMem (&BootKeys, sizeof (BootKeys));
++  if (!EFI_ERROR (mKeys->Poll (mKeys, &BootKeys)) && (BootKeys.VolumeUp || BootKeys.VolumeDown)) {
++    SerialPrint ("OFFCHG: boot volume key held, skip charger -> menu\r\n");
++    return FALSE;
++  }
++
++  PonMatch = PonChgIsCharger (Log, sizeof (Log));
++  SerialPrint (Log);
++  if (!PonMatch) {
++    SerialPrint ("OFFCHG: PON cause is not charger cold-plug, booting normal menu\r\n");
++  }
++  return PonMatch;
++}
++
++/**
++  关机充电完整会话（仅当 OffChgShouldPrompt 为 TRUE 时调用）。
++  正常返回 = 用户主动退出充电界面回交互菜单；拔电确认断电在 OffChgPowerOff 内完成不返回。
++  全程不读 FAT 文件、不写 GPT/槽位/BCB、不访问 SDAM1、不触发冷重启。
++**/
++STATIC
++VOID
++OffChgRunSession (
++  VOID
++  )
++{
++  OFFCHG_PREV            Prev;
++  OFFCHG_INPUT           In;
++  TB710FU_BATTERY_INFO   Info;
++  UINT32                 ElapsedMs;
++  UINT32                 SinceGoodVbusMs;
++  UINT32                 Percent = 0;
++  UINT32                 PowerMw = 0;
++  UINT32                 UnplugMs = 0;
++  UINT32                 IdleMs = 0;
++  UINT32                 SampleMs = 0;
++  UINT32                 RedrawMs = 0;
++  UINT32                 AnimMs = 0;
++  UINT32                 PowerHeldMs = 0;
++  UINT32                 LogMs = 0;
++  BOOLEAN                PowerLongDone = FALSE;
++  BOOLEAN                PowerIgnoreHold = FALSE;
++  BOOLEAN                ScreenOn = TRUE;
++  BOOLEAN                ChargingFlag = TRUE;
++  BOOLEAN                EnterCharger = FALSE;
++  BOOLEAN                VbusOk;
++  TB710FU_UI_RECT        BoxR;
++  TB710FU_UI_RECT        BtnNo;
++  TB710FU_UI_RECT        BtnYes;
++  UINTN                  Try;
++
++  // ---------- 阶段 A：5 秒可交互确认窗 ----------
++  ZeroMem (&Prev, sizeof (Prev));
++  OffChgPoll (&Prev, &In);   // 锁存当前已按住按键，防止进入瞬间把旧按下状态当新边沿
++
++  OffChgReadBattery (&Info);
++  if (Info.VoltageMv >= 2800U) {
++    Percent = Info.Percent;
++  }
++  PowerMw         = Info.PowerMw;
++  SinceGoodVbusMs = OffChgVbusPresent (&Info) ? 0U : (OFFCHG_PROMPT_MS + 1U);
++  ElapsedMs       = 0U;
++
++  OffChgSetBacklight (OFFCHG_BL_ON);
++  FullRedraw (0xFFFFFFFFU);
++  OffChgDrawPrompt (ElapsedMs);
++  SerialPrint ("OFFCHG: charger prompt 5s started (Vol=menu, Power=charge, touch buttons supported)\r\n");
++
++  while (ElapsedMs < OFFCHG_PROMPT_MS) {
++    gBS->Stall (OFFCHG_TICK_MS * 1000U);
++    ElapsedMs       += OFFCHG_TICK_MS;
++    SinceGoodVbusMs += OFFCHG_TICK_MS;
++
++    OffChgPoll (&Prev, &In);
++
++    // 音量键：立即取消充电，去交互菜单（用户预期“按一下音量键就能进菜单”）
++    if (In.VolPress) {
++      SerialPrint ("OFFCHG: prompt cancelled by volume key -> interactive menu\r\n");
++      OffChgSetBacklight (OFFCHG_BL_ON);
++      return;
++    }
++
++    VbusOk = FALSE;
++    if (In.PowerPress) {
++      // 手动确认：给最多 ~450ms 三次短重试确认 VBUS 仍在位，避免因 PD 重协商瞬间掉压误判
++      for (Try = 0; Try < 3U; Try++) {
++        OffChgReadBattery (&Info);
++        if (OffChgVbusPresent (&Info)) {
++          VbusOk = TRUE;
++          break;
++        }
++        if (Try < 2U) {
++          gBS->Stall (150000ULL);
++          ElapsedMs       += 150U;
++          SinceGoodVbusMs += 150U;
++        }
++      }
++      if (VbusOk) {
++        EnterCharger = TRUE;
++        break;
++      }
++      SerialPrint ("OFFCHG: power confirm but VBUS not confirmed present, stay in prompt\r\n");
++    }
++
++    if (In.Tap) {
++      UiGetConfirmBoxRect (&mSurface, &BoxR);
++      UiGetConfirmButtonRect (&mSurface, FALSE, &BtnNo);
++      UiGetConfirmButtonRect (&mSurface, TRUE, &BtnYes);
++      if (UiRectContains (&BtnYes, In.LastX, In.LastY)) {
++        OffChgReadBattery (&Info);
++        if (OffChgVbusPresent (&Info)) {
++          EnterCharger = TRUE;
++          break;
++        }
++        SerialPrint ("OFFCHG: touch Yes but VBUS not confirmed, stay in prompt\r\n");
++      } else if (UiRectContains (&BtnNo, In.LastX, In.LastY) ||
++                 !UiRectContains (&BoxR, In.LastX, In.LastY)) {
++        SerialPrint ("OFFCHG: prompt cancelled by touch -> interactive menu\r\n");
++        OffChgSetBacklight (OFFCHG_BL_ON);
++        return;
++      }
++    }
++
++    // 每 250ms 复核 VBUS：插着线拔走（读到真实低 VBUS）立即回菜单，绝不在断线后进充电
++    if ((ElapsedMs % 250U) == 0U) {
++      OffChgReadBattery (&Info);
++      if (Info.VoltageMv >= 2800U) {
++        Percent = Info.Percent;
++      }
++      PowerMw = Info.PowerMw;
++      if (OffChgVbusPresent (&Info)) {
++        SinceGoodVbusMs = 0U;
++        ChargingFlag    = TRUE;
++      } else if (OffChgVbusLow (&Info)) {
++        SerialPrint ("OFFCHG: cable unplugged during prompt (low VBUS) -> interactive menu\r\n");
++        OffChgSetBacklight (OFFCHG_BL_ON);
++        return;
++      }
++    }
++
++    // 倒计时文字每秒才变一次，整秒刷新一次避免闪屏
++    if ((ElapsedMs % 1000U) == 0U) {
++      OffChgDrawPrompt (ElapsedMs);
++    }
++  }
++
++  // 5 秒到期自动进入条件：最近 500ms 内确实确认过 VBUS 在位（ADC 全错时不会自动进充电）
++  if (!EnterCharger) {
++    if (SinceGoodVbusMs <= 500U) {
++      EnterCharger = TRUE;
++    } else {
++      SerialPrint ("OFFCHG: prompt timeout without fresh VBUS confirmation -> interactive menu\r\n");
++      OffChgSetBacklight (OFFCHG_BL_ON);
++      return;
++    }
++  }
++
++  // ---------- 阶段 B：关机充电界面 ----------
++  SerialPrint ("OFFCHG: entering charger UI (Vol or hold Power>=2s -> menu; unplug >=10s -> power off)\r\n");
++  OffChgReadBattery (&Info);
++  if (Info.VoltageMv >= 2800U) {
++    Percent = Info.Percent;
++  }
++  PowerMw      = Info.PowerMw;
++  ChargingFlag = OffChgVbusPresent (&Info);
++  ScreenOn     = TRUE;
++  UiRenderCharger (&mSurface, Percent, ChargingFlag, TRUE, PowerMw, FALSE, 0);
++  gBS->Stall (50000ULL);
++  OffChgSetBacklight (OFFCHG_BL_ON);
++  OffChgPoll (&Prev, &In);
 +
 +  while (TRUE) {
-+    TB710FU_KEY_STATE  Keys;
-+    BOOLEAN            Power = FALSE;
++    gBS->Stall (OFFCHG_TICK_MS * 1000U);
++    AnimMs   += OFFCHG_TICK_MS;
++    IdleMs   += OFFCHG_TICK_MS;
++    SampleMs += OFFCHG_TICK_MS;
++    RedrawMs += OFFCHG_TICK_MS;
++    LogMs    += OFFCHG_TICK_MS;
 +
-+    gBS->Stall (OFFCHG_FRAME_MS * 1000U);
-+    NowMs += OFFCHG_FRAME_MS;
-+
-+    if ((mKeys != NULL) && !EFI_ERROR (mKeys->Poll (mKeys, &Keys))) {
-+      Power = Keys.Power;
++    OffChgPoll (&Prev, &In);
++    if (In.PowerDown) {
++      PowerHeldMs += OFFCHG_TICK_MS;
 +    }
 +
-+    if (NowMs - LastPollMs >= OFFCHG_POLL_MS) {
-+      UINT32  RawPct;
-+      UINT32  NewPwr;
-+      INT32   Diff;
-+      LastPollMs = NowMs;
-+      OffChgReadBattery ();
-+
-+      RawPct = HasBase ? OffChgBaselinePct (BasePct, BaseMv, mOffChgMv) : mOffChgPercent;
-+      if ((DisplayPct == 0xFFFFFFFFU) ||
-+          (RawPct >= DisplayPct + 2U) ||
-+          (RawPct + 3U <= DisplayPct))
-+      {
-+        DisplayPct = RawPct;
-+        Dirty = TRUE;
-+      }
-+
-+      if ((mOffChgCharging || mOffChgFull) != LastCharging) {
-+        LastCharging = mOffChgCharging || mOffChgFull;
-+        Dirty = TRUE;
-+      }
-+
-+      /* 功率显示直接跟随真实读数（拔电后如实降到接近 0W） */
-+      NewPwr = mOffChgPowerMw;
-+      Diff = (NewPwr > PowerMw) ? (INT32)(NewPwr - PowerMw) : -(INT32)(PowerMw - NewPwr);
-+      if ((Diff >= 300) || (Diff <= -300) || ((NewPwr < 100U) != (PowerMw < 100U))) {
-+        CHAR8  PwrMsg[96];
-+        PowerMw = NewPwr;
-+        Dirty = TRUE;
-+        AsciiSPrint (PwrMsg, sizeof (PwrMsg),
-+          "OFFCHG: pct=%d power=%umW present=%d\r\n", (INT32)DisplayPct, PowerMw, (INT32)mOffChgPresent);
-+        SerialPrint (PwrMsg);
-+      } else {
-+        PowerMw = NewPwr;
-+      }
-+
-+      /* 拔线判定：修复 main 的 NewPwr 自锁与 BatteryFull 豁免缺陷。
-+       * 只要充电器供电/在位信号连续消失满 6s，即执行真断电关机。 */
-+      if (!mOffChgPresent) {
-+        UnplugMs += OFFCHG_POLL_MS;
-+        if (UnplugMs >= OFFCHG_UNPLUG_MS) {
-+          SerialPrint ("OFFCHG: charger unplugged -> SYSTEM_OFF\r\n");
-+          OffChgFlushBlack ();
-+          gBS->Stall (60000);
-+          if (mPanelPower != NULL) {
-+            mPanelPower->SetBrightness (mPanelPower, 0);
-+          }
-+          gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
-+          (VOID)MenuSmc4 (0x84000008ULL, 0, 0, 0, NULL);
-+          while (TRUE) {
-+            gBS->Stall (100000);
-+          }
-+        }
-+      } else {
-+        UnplugMs = 0;
-+      }
-+    }
-+
-+    /* 15s 自动熄屏（保持背光 1/4080 避免面板重新点亮时刷出 XBL 开机画面） */
-+    if (ScreenOn && ((NowMs - ScreenOnMs >= OFFCHG_TIMEOUT_MS) ||
-+                     (mOffChgFull && (NowMs > 5000U))))
-+    {
-+      ScreenOn = FALSE;
-+      OffChgFlushBlack ();
-+      gBS->Stall (60000);
-+      if (mPanelPower != NULL) {
-+        mPanelPower->SetBrightness (mPanelPower, OFFCHG_BL_DIM);
-+      }
-+      Dirty = TRUE;
-+    }
-+
-+    if (Power && !LastPower) {
-+      ArmLongPress = ScreenOn;
-+      if (!ScreenOn) {
++    if (!ScreenOn) {
++      // 熄屏下：按任意键或触摸只负责点亮，不误触退出/关机；本次按住期间不触发长按退出
++      if (In.PowerPress || In.VolPress || In.TouchDown) {
 +        ScreenOn = TRUE;
-+        ScreenOnMs = NowMs;
-+        OffChgFlushFrame (DisplayPct, LastCharging, PowerMw, NowMs);
-+        gBS->Stall (60000);
-+        if (mPanelPower != NULL) {
-+          mPanelPower->SetBrightness (mPanelPower, OFFCHG_BL_LEVEL);
-+        }
-+        gBS->Stall (30000);
-+        OffChgFlushFrame (DisplayPct, LastCharging, PowerMw, NowMs);
-+        Dirty = FALSE;
-+      }
-+    }
-+    if (Power) {
-+      if (ArmLongPress && ScreenOn) {
-+        PowerHeldMs += OFFCHG_FRAME_MS;
-+        if (PowerHeldMs >= OFFCHG_LONG_MS) {
-+          SerialPrint ("OFFCHG: long power -> cold reset to dual-boot menu\r\n");
-+          MenuPsciColdReset ();
-+          while (TRUE) {
-+            gBS->Stall (100000);
-+          }
++        IdleMs   = 0U;
++        UiRenderCharger (&mSurface, Percent, ChargingFlag, TRUE, PowerMw, FALSE, AnimMs);
++        OffChgSetBacklight (OFFCHG_BL_ON);
++        if (In.PowerDown) {
++          PowerIgnoreHold = TRUE;
 +        }
 +      }
 +    } else {
-+      if (LastPower && (PowerHeldMs >= 150U) && (PowerHeldMs < OFFCHG_LONG_MS) && ArmLongPress) {
-+        ScreenOn = FALSE;
-+        OffChgFlushBlack ();
-+        gBS->Stall (60000);
-+        if (mPanelPower != NULL) {
-+          mPanelPower->SetBrightness (mPanelPower, OFFCHG_BL_DIM);
-+        }
++      // 亮屏下：音量键单击立即退出充电回交互菜单（不冷重启，避免 PON 死循环）
++      if (In.VolPress) {
++        SerialPrint ("OFFCHG UI: volume pressed -> return to interactive menu (no reboot)\r\n");
++        OffChgSetBacklight (OFFCHG_BL_ON);
++        return;
 +      }
-+      PowerHeldMs = 0;
-+      ArmLongPress = FALSE;
++      // 长按电源 >=2s 也安全退出到交互菜单（替代昨晚错误的 MenuPsciColdReset）
++      if (In.PowerDown && (PowerHeldMs >= OFFCHG_LONG_PRESS_MS) && !PowerLongDone && !PowerIgnoreHold) {
++        PowerLongDone = TRUE;
++        SerialPrint ("OFFCHG UI: power held >=2s -> return to interactive menu (no reboot)\r\n");
++        OffChgSetBacklight (OFFCHG_BL_ON);
++        return;
++      }
++      // 短按电源松手：熄屏并写背光 0（真灭背光，不是 1/4080 微光）
++      if (In.PowerRelease && !PowerLongDone && !PowerIgnoreHold &&
++          (PowerHeldMs > 0U) && (PowerHeldMs < OFFCHG_LONG_PRESS_MS)) {
++        ScreenOn = FALSE;
++        IdleMs   = 0U;
++        UiRenderCharger (&mSurface, Percent, ChargingFlag, FALSE, PowerMw, FALSE, AnimMs);
++        OffChgSetBacklight (OFFCHG_BL_OFF);
++      }
++      if (In.Tap) {
++        IdleMs = 0U;
++      }
 +    }
-+    LastPower = Power;
 +
++    if (!In.PowerDown) {
++      PowerHeldMs     = 0U;
++      PowerLongDone   = FALSE;
++      PowerIgnoreHold = FALSE;
++    }
++
++    // 自动熄屏：15 秒无操作（与上游 PR #6 一致）
++    if (ScreenOn && (IdleMs >= OFFCHG_DIM_MS)) {
++      ScreenOn = FALSE;
++      IdleMs   = 0U;
++      UiRenderCharger (&mSurface, Percent, ChargingFlag, FALSE, PowerMw, FALSE, AnimMs);
++      OffChgSetBacklight (OFFCHG_BL_OFF);
++    }
++
++    // 电池 / VBUS 每秒采样；拔电判定只认 VBUS 电压本身
++    if (SampleMs >= 1000U) {
++      SampleMs = 0U;
++      OffChgReadBattery (&Info);
++      if (Info.VoltageMv >= 2800U) {
++        Percent = Info.Percent;
++      }
++      PowerMw      = Info.PowerMw;
++      ChargingFlag = OffChgVbusPresent (&Info);
++
++      if (OffChgVbusPresent (&Info)) {
++        // VBUS >=4000mV 且 <=22000mV：供电在位，拔电计时立即清零（PD 重协商恢复即归零）
++        UnplugMs = 0U;
++      } else if (OffChgVbusLow (&Info)) {
++        // 只有“确实读成功且 VBUS <3500mV”才累计拔电时长
++        if (UnplugMs < 60000U) {
++          UnplugMs += 1000U;
++        }
++        if (UnplugMs >= OFFCHG_UNPLUG_CONFIRM_MS) {
++          OffChgPowerOff ();   // 永不返回
++        }
++      } else {
++        // VbusValid=FALSE（ADC 超时/权限错误）或迟滞区 3500..4000mV：
++        // 冻结计时——错误本身绝不推进关机，也不抹掉已有的低 VBUS 证据
++      }
++    }
++
++    if ((LogMs >= 5000U) || (UnplugMs > 0U && (LogMs >= 2000U))) {
++      LogMs = 0U;
++      {
++        CHAR8  Buf[160];
++        AsciiSPrint (Buf, sizeof (Buf),
++                     "OFFCHG stat vbus=%u valid=%u pct=%u pwr=%u unplug=%u screen=%u\r\n",
++                     (UINT32)Info.VbusMv, (UINT32)(Info.VbusValid ? 1U : 0U),
++                     (UINT32)Percent, (UINT32)PowerMw, (UINT32)UnplugMs,
++                     (UINT32)(ScreenOn ? 1U : 0U));
++        SerialPrint (Buf);
++      }
++    }
++
++    // 界面绘制：1 秒一次完整静态层更新（电量数字/瓦数），其余 50ms 帧只做圆环流光局部动画
 +    if (ScreenOn) {
-+      if (Dirty) {
-+        UiRenderCharger (&mSurface, DisplayPct, LastCharging, TRUE, PowerMw, FALSE, NowMs);
-+        Dirty = FALSE;
-+      } else if (LastCharging) {
-+        UiRenderCharger (&mSurface, DisplayPct, LastCharging, TRUE, PowerMw, TRUE, NowMs);
++      if (RedrawMs >= 1000U) {
++        RedrawMs = 0U;
++        UiRenderCharger (&mSurface, Percent, ChargingFlag, TRUE, PowerMw, FALSE, AnimMs);
++      } else {
++        UiRenderCharger (&mSurface, Percent, ChargingFlag, TRUE, PowerMw, TRUE, AnimMs);
 +      }
 +    }
 +  }
@@ -26036,28 +26131,32 @@ index 9cd8393..de40252 100644
  //
  // ------------------------- 主入口 -------------------------
  //
-@@ -1517,6 +2061,21 @@ UefiMain (
-       ForceMenu = BootKeys.VolumeUp || BootKeys.VolumeDown;
-     }
+@@ -1546,6 +2192,25 @@ UefiMain (
+   FullRedraw (LastSeconds);
+   ResetInputLatch ();
  
-+    {
-+      CHAR8  PonLog[256];
++  // 充电插入流程：仅 PON 判为充电器上电且未按音量键时进入 5 秒确认与充电会话；
++  // 会话返回（用户退出/取消/读不到 VBUS）一律进入无倒计时交互菜单，绝不冷重启。
++  if (OffChgShouldPrompt ()) {
++    OffChgRunSession ();
++    TimeoutMs            = 0U;
++    ElapsedMs            = 0U;
++    BatteryTickMs        = 0U;
++    LastSeconds          = 0xFFFFFFFFU;
++    PendingConfirm       = FALSE;
++    PendingAction        = ACTION_BOOT;
++    YesSelected          = FALSE;
++    DangerConfirm        = FALSE;
++    mSerialRequestedBoot = FALSE;
++    OffChgSetBacklight (OFFCHG_BL_ON);
++    RefreshHardwareStatus ();
++    FullRedraw (0xFFFFFFFFU);
++    ResetInputLatch ();
++  }
 +
-+      PonLog[0] = '\0';
-+      if (!ForceMenu && PonChgIsCharger (PonLog, sizeof (PonLog))) {
-+        SerialPrint (PonLog);
-+        return OffChgRunChargerUi ();
-+      }
-+      if (PonLog[0] != '\0') {
-+        SerialPrint (PonLog);
-+      } else if (!ForceMenu) {
-+        SerialPrint ("OFFCHG: PON verdict=non-charger -> normal menu\r\n");
-+      }
-+    }
-+
-     if (ForceMenu) {
-       TimeoutMs = 0U;
-     } else if (mMenuConfig.HasTimeout) {
+   while (TRUE) {
+     BOOLEAN  TriggerAction = FALSE;
+ 
 diff --git a/Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuMenuUi.c b/Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuMenuUi.c
 index 376078f..9a16762 100644
 --- a/Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuMenuUi.c
@@ -26753,23 +26852,455 @@ index c0e1a46..6369131 100644
  UiRedrawCard (
    IN CONST TB710FU_UI_SURFACE  *Surface,
 diff --git a/Platform/Lenovo/tb710fuPkg/Drivers/Tb710fuBatteryDxe/Tb710fuBatteryDxe.c b/Platform/Lenovo/tb710fuPkg/Drivers/Tb710fuBatteryDxe/Tb710fuBatteryDxe.c
-index 67c607c..5b0f121 100644
+index 67c607c..d43dfd7 100644
 --- a/Platform/Lenovo/tb710fuPkg/Drivers/Tb710fuBatteryDxe/Tb710fuBatteryDxe.c
 +++ b/Platform/Lenovo/tb710fuPkg/Drivers/Tb710fuBatteryDxe/Tb710fuBatteryDxe.c
-@@ -51,6 +51,8 @@
+@@ -5,11 +5,18 @@
+     同机设备树没有独立的电量计或充电 IC 节点，电源信息由 PM8550 家族的
+     PMIC 充电器块提供；因此 UEFI 侧唯一可用的通道是 SPMI 观测者读。
+ 
+-  取值与校验：
+-    - 电压：读 CHGR 的 VBAT ADC（12 位），按 6V 满量程换算；
+-      结果必须落在 2.5V..5.2V，否则按“不可读”处理；
+-    - 充电状态：读实时状态寄存器的 VBUS / CHG 位段；
+-    - 电量百分比：由电压按锂电放电曲线粗映射，标为估算。
++  取值与校验（U-AB 修复版）：
++    - ADC5 读取采用上游 PR #6 已实测的 PBS 握手与 Fresh=TRUE 双转换流程
++      （切换通道后丢弃首笔，检查 CH0 EOC_STS(0x4A)，绝不动 SDAM1 热监测）；
++    - 电压：VBAT_SNS_QBG(0x8F) 优先、VBAT_SNS_CHGR(0x94) 回退，
++      分压 1/3（prescale_index=1），full_scale_code_volt=0x70E4(28900)，
++      mV = code * 1875 * 3 / 28900，必须落在 2800..4650 mV（1S 硅碳电池）；
++    - 适配器在位：以 USB_SNS_V_16(0x11) VBUS 毫伏为准（4000..22000mV）；
++      ADC 读取失败时 VbusValid=FALSE，绝不当作“未接充电器/已拔电”；
++    - 充电状态：VBUS 有效在位即为供电中，寄存器状态仅作参考（SID7:0x1030
++      在本机 UEFI 会失败，上游 PR #8 实机已记录）；
++    - 功率：按官方 qcom_vadc_scale_hw_calib_current 公式由 IIN_SMB(0x19)
++      与 VBUS 计算，去掉粘滞缓存与经验乘系数，不合理显示 0（界面显示 --W）。
+ 
+   未标定部分（docs/硬件事实.md 的 [TBD]）：
+     - 充电器块所属 SID 与外设基址默认 SID 7（PM8550B）/ 0x1000，可用 PCD 覆盖；
+@@ -34,23 +41,11 @@
+ #include "Protocol/Tb710fuBattery.h"
+ #include "Tb710fuBoard.h"
+ 
+-//
+-// PM8550B ADC5 Gen3（SID 7，SDAM0 @ 0x9000）
+-// 通道号见 dt-bindings/iio/qcom,spmi-adc5-gen3-pm8550b.h
+-//
+-#define ADC5_HS                  0x45U
+-#define ADC5_HS_READY            0x01U
+-#define ADC5_STATUS1             0x46U
+-#define ADC5_STATUS1_EOC         BIT0
+-#define ADC5_SID_REG             0x4FU
+-#define ADC5_CONFIG_LEN          7U
+-#define ADC5_CONV_REQ            0xE5U
+-#define ADC5_CONV_REQ_BIT        BIT0
+-#define ADC5_DATA0               0x5CU
+-#define ADC5_EOC_CLR             0x4BU
++// ADC5 原始码与通道定义来自上游 PR #6 的 PBS 转换流程（内嵌为 STATIC，避免改动 .inf）
  #define ADC5_VBAT_CHGR           0x94U
  #define ADC5_VBAT_QBG            0x8FU
  #define ADC5_VPH_PWR             0x8EU
-+#define ADC5_USB_SNS_V_16        0x11U   /* PM8550B USB sense /16 */
-+#define ADC5_IIN_SMB             0x19U   /* PM8550B SMB input current, prescale 1280/4100 */
++#define ADC5_IIN_SMB             0x19U
  
  //
  // 电压到电量的粗映射（锂离子放电曲线近似，仅用于指示）
-@@ -286,6 +288,53 @@ ReadBatteryVoltage (
-   return EFI_SUCCESS;
+@@ -119,57 +114,133 @@ VoltageToPercent (
  }
  
-+/** ADC5 Gen3 code -> microvolts, per qcom_vadc_scale_hw_calib_current(). **/
+ 
+-/**
+-  触发一次 ADC5 Gen3 转换并读原始码。
++// The SDAM belongs to PMK8550 (SID 0). Its target is PM8550B (SID 7).
++#define ADC5_HS                  0x45U
++#define ADC5_HS_READY            0x01U
++#define ADC5_STATUS1             0x46U
++#define ADC5_STATUS1_EOC         BIT0
++#define ADC5_STATUS1_FAULT       BIT7
++#define ADC5_EOC_STS             0x4AU
++#define ADC5_EOC_CH0             BIT0
++#define ADC5_EOC_CLR             0x4BU
++#define ADC5_CONV_ERR_CLR        0x4EU
++#define ADC5_SID_REG             0x4FU
++#define ADC5_PERPH_CH            0x50U
++#define ADC5_CONFIG_LEN          7U
++#define ADC5_DATA0               0x5CU
++#define ADC5_CONV_REQ            0xE5U
++#define ADC5_CONV_REQ_BIT        BIT0
++#define ADC5_USB_SNS_V_16        0x11U
+ 
+-  时序参考 Linux qcom-spmi-adc5-gen3.c：等 HS ready -> 写 7 字节配置
+-  -> 写 CONV_REQ -> 轮询 STATUS1.EOC -> 读 DATA0/1 -> 清 EOC。
+-**/
++// PBS handles a status acknowledgement as a separate mailbox operation.
++// A write to EOC_CLR alone does not consume the old sample. PERPH_CH=0
++// followed by CONV_REQ=1 clears status without starting a conversion.
+ STATIC
+ EFI_STATUS
+-Adc5ReadChannelAt (
+-  IN  UINT8   SdamSid,
+-  IN  UINT16  Base,
+-  IN  UINT8   TargetSid,
+-  IN  UINT8   Channel,
+-  OUT UINT16  *Code
++Adc5PostClear (
++  IN UINT8   SdamSid,
++  IN UINT16  Base,
++  IN UINT8   ClearReg
+   )
+ {
+   EFI_STATUS  Status;
+-  UINT8       Config[ADC5_CONFIG_LEN];
+-  UINT8       Value;
+-  UINTN       Index;
+-  UINTN       Poll;
+ 
+-  // 1. 等 handshake ready（PMK8550 SDAM @ 0x9000/0x9100）
+-  for (Poll = 0; Poll < 150; Poll++) {
+-    if (!EFI_ERROR (Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_HS), &Value)) && (Value == ADC5_HS_READY)) {
+-      break;
+-    }
+-    MicroSecondDelay (100);
++  Status = Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ClearReg), BIT0);
++  if (!EFI_ERROR (Status)) {
++    Status = Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_PERPH_CH), 0);
+   }
+-  if (Poll == 150) {
+-    return EFI_TIMEOUT;
++  if (!EFI_ERROR (Status)) {
++    Status = Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_CONV_REQ), ADC5_CONV_REQ_BIT);
+   }
++  return Status;
++}
+ 
+-  // 2. 读回现有配置，保留校准/抽取/平均参数，只改目标 PMIC SID、请求位、定时器、通道
+-  for (Index = 0; Index < ADC5_CONFIG_LEN; Index++) {
+-    Status = Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_SID_REG + Index), &Config[Index]);
++typedef enum {
++  Adc5Prepare,       // drain a previous user's channel 0 result, if any
++  Adc5Converted,     // our immediate conversion must have completed
++  Adc5Cleared,       // PBS must have consumed our acknowledgement
++  Adc5MailboxIdle    // no command pending before restoring shared fields
++} ADC5_PHASE;
++
++STATIC
++EFI_STATUS
++Adc5WaitFresh (
++  IN UINT8       SdamSid,
++  IN UINT16      Base,
++  IN ADC5_PHASE  Phase
++  )
++{
++  EFI_STATUS  Status;
++  UINT8       Value;
++  UINTN       Poll;
++  BOOLEAN     Idle    = FALSE;
++  BOOLEAN     Convert = (Phase == Adc5Converted);
++
++  // A slow conversion can be retried by the PMIC for hundreds of ms.
++  // Give it 50 ms here and leave the picker interactive on timeout.
++  // A handshake or acknowledgement gets the normal 15 ms budget.
++  for (Poll = 0; Poll < (Convert ? 50U : 150U); Poll++) {
++    Status = Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_HS), &Value);
+     if (EFI_ERROR (Status)) {
+       return Status;
+     }
++    Idle = (Value == ADC5_HS_READY);
++    if (Idle) {
++      Status = Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_CONV_REQ), &Value);
++      if (EFI_ERROR (Status)) {
++        return Status;
++      }
++      Idle = (Value == 0);
++    }
++    if (Idle) {
++      if (Phase == Adc5MailboxIdle) {
++        return EFI_SUCCESS;
++      }
++      Status = Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_STATUS1), &Value);
++      if (EFI_ERROR (Status)) {
++        return Status;
++      }
++      if ((Value & ADC5_STATUS1_FAULT) != 0) {
++        Status = Adc5PostClear (SdamSid, Base, ADC5_CONV_ERR_CLR);
++        return EFI_ERROR (Status) ? Status : EFI_PROTOCOL_ERROR;
++      }
++      // STATUS1.EOC may refer to a different channel. Only CH0 belongs
++      // to the immediate conversion. Preserve all other channels.
++      Status = Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_EOC_STS), &Value);
++      if (EFI_ERROR (Status)) {
++        return Status;
++      }
++      if (((Value & ADC5_EOC_CH0) != 0) == Convert) {
++        return EFI_SUCCESS;
++      }
++      if (Phase == Adc5Prepare) {
++        Status = Adc5PostClear (SdamSid, Base, ADC5_EOC_CLR);
++        if (EFI_ERROR (Status)) {
++          return Status;
++        }
++        Phase = Adc5Cleared;
++        Idle  = FALSE;
++      }
++    }
++    MicroSecondDelay (Convert ? 1000U : 100U);
+   }
+-  Config[0] = TargetSid & 0x0F;          // 被采样通道所属 PMIC SID（PM8550B = 7）
+-  Config[1] = 0x80;                      // CHAN_CONV_REQ
+-  Config[2] = 0x01;                      // TIME_IMMEDIATE
+-  Config[5] = Channel;                   // ADC_CH_SEL_CTL
+-  if ((Config[3] & 0x30) == 0) {
+-    Config[3] |= 0x08;                   // 默认 840us 抽取（若原值为 0）
++  if (!Idle) {
++    return EFI_NOT_READY;
+   }
+-  Config[4] |= 0x80;                     // FAST_AVG enable
+-  Config[6] &= 0x0F;
++  return Convert ? EFI_TIMEOUT : EFI_NO_RESPONSE;
++}
++
++STATIC
++EFI_STATUS
++Adc5Start (
++  IN UINT8        SdamSid,
++  IN UINT16       Base,
++  IN CONST UINT8  *Config
++  )
++{
++  EFI_STATUS  Status;
+ 
+-  // 3. 写配置（SPMI 单次最多 4 字节，分两段）
++  // Re-arm all seven configuration bytes, including PERPH_CH, every time.
+   Status = Tb710fuPmicWrite16 (SdamSid, (UINT16)(Base + ADC5_SID_REG), (UINT16)(Config[0] | (Config[1] << 8)));
+   if (EFI_ERROR (Status)) {
+     return Status;
+@@ -186,40 +257,190 @@ Adc5ReadChannelAt (
+   if (EFI_ERROR (Status)) {
+     return Status;
+   }
++  return Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_CONV_REQ), ADC5_CONV_REQ_BIT);
++}
+ 
+-  // 4. 触发转换
+-  Value  = ADC5_CONV_REQ_BIT;
+-  Status = Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_CONV_REQ), Value);
+-  if (EFI_ERROR (Status)) {
+-    return Status;
+-  }
++// The Android ADC5 Gen3 voltage scale assumes absolute calibration.
++// Index is relative to SID (0x4f). Leave every unrelated bit untouched.
++STATIC CONST struct {
++  UINT8  Index;
++  UINT8  Mask;
++  UINT8  Bits;
++} mAdc5FreshFields[] = {
++  { 3, 0x3C, 0x28 }, // 0x52: absolute calibration, 1360-sample decimation
++  { 4, 0x87, 0x80 }, // 0x53: fast averaging enabled, one sample
++  { 6, 0x0F, 0x00 }  // 0x55: minimum settling time (15 us)
++};
+ 
+-  // 5. 轮询 EOC（最长 500 ms）
+-  for (Poll = 0; Poll < 500; Poll++) {
+-    if (!EFI_ERROR (Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_STATUS1), &Value)) && ((Value & ADC5_STATUS1_EOC) != 0)) {
+-      break;
++// The installed battery DXE inherits these fields and uses a different
++// scale. Restore only the changed bits without posting another request.
++STATIC
++EFI_STATUS
++Adc5RestoreFields (
++  IN UINT8        SdamSid,
++  IN UINT16       Base,
++  IN CONST UINT8  *Saved
++  )
++{
++  EFI_STATUS  Result = EFI_SUCCESS;
++  EFI_STATUS  Status;
++  UINTN       Field;
++  UINT16      Addr;
++  UINT8       Mask;
++  UINT8       Value;
++  UINT8       Original;
++
++  for (Field = 0; Field < ARRAY_SIZE (mAdc5FreshFields); Field++) {
++    Mask     = mAdc5FreshFields[Field].Mask;
++    Original = Saved[Field] & Mask;
++    if (Original == mAdc5FreshFields[Field].Bits) {
++      continue;
++    }
++    Status = Adc5WaitFresh (SdamSid, Base, Adc5MailboxIdle);
++    if (EFI_ERROR (Status)) {
++      return Status;
++    }
++    Addr = (UINT16)(Base + ADC5_SID_REG + mAdc5FreshFields[Field].Index);
++    Status = Tb710fuPmicRead8 (SdamSid, Addr, &Value);
++    if (!EFI_ERROR (Status) && ((Value & Mask) != Original)) {
++      Status = Tb710fuPmicWrite8 (SdamSid, Addr, (UINT8)((Value & ~Mask) | Original));
++    }
++    if (EFI_ERROR (Status) && !EFI_ERROR (Result)) {
++      Result = Status;
+     }
+-    MicroSecondDelay (1000);
+   }
+-  if (Poll == 500) {
+-    return EFI_TIMEOUT;
++  return Result;
++}
++
++STATIC
++EFI_STATUS
++Adc5ReadChannelAt (
++  IN  UINT8   SdamSid,
++  IN  UINT16  Base,
++  IN  UINT8   TargetSid,
++  IN  UINT8   Channel,
++  IN  BOOLEAN Fresh,
++  OUT UINT16  *Code
++  )
++{
++  EFI_STATUS  Status;
++  UINT8       Config[ADC5_CONFIG_LEN];
++  UINT8       Saved[ARRAY_SIZE (mAdc5FreshFields)];
++  UINTN       Field;
++  UINT8       Value;
++  UINTN       Index;
++  UINTN       Poll;
++  UINTN       Pass;
++  UINT16      Sample;
++
++  if (Fresh) {
++    Status = Adc5WaitFresh (SdamSid, Base, Adc5Prepare);
++    if (EFI_ERROR (Status)) {
++      return Status;
++    }
++  } else {
++    // Keep the legacy diagnostic/DXE path and its single conversion.
++    for (Poll = 0; Poll < 150; Poll++) {
++      Status = Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_HS), &Value);
++      if (!EFI_ERROR (Status) && (Value == ADC5_HS_READY)) {
++        break;
++      }
++      MicroSecondDelay (100);
++    }
++    if (Poll == 150) {
++      return EFI_TIMEOUT;
++    }
+   }
+ 
+-  // 6. 读结果并清状态
+-  Status = Tb710fuPmicRead16 (SdamSid, (UINT16)(Base + ADC5_DATA0), Code);
+-  if (EFI_ERROR (Status)) {
+-    return Status;
++  // Keep the board settings when switching the target and channel.
++  for (Index = 0; Index < ADC5_CONFIG_LEN; Index++) {
++    Status = Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_SID_REG + Index), &Config[Index]);
++    if (EFI_ERROR (Status)) {
++      return Status;
++    }
++  }
++  Config[0] = TargetSid & 0x0F;          // 被采样通道所属 PMIC SID（PM8550B = 7）
++  Config[1] = 0x80;                      // CHAN_CONV_REQ
++  Config[2] = 0x01;                      // TIME_IMMEDIATE
++  Config[5] = Channel;                   // ADC_CH_SEL_CTL
++  if (Fresh) {
++    for (Field = 0; Field < ARRAY_SIZE (mAdc5FreshFields); Field++) {
++      Index = mAdc5FreshFields[Field].Index;
++      Saved[Field] = Config[Index];
++      Config[Index] = (UINT8)((Config[Index] & ~mAdc5FreshFields[Field].Mask) |
++                              mAdc5FreshFields[Field].Bits);
++    }
++  } else {
++    if ((Config[3] & 0x30) == 0) {
++      Config[3] |= 0x08;                   // Keep the board's decimation default.
++    }
++    Config[4] |= 0x80;                     // FAST_AVG enable
++    Config[6] &= 0x0F;
+   }
+ 
+-  Value = 0x01;
+-  (VOID)Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_EOC_CLR), Value);
+-  return EFI_SUCCESS;
++  // Discard the first result after switching the mux. Do not expose either
++  // reading until both conversions and both acknowledgements have succeeded.
++  for (Pass = 0; Pass < (Fresh ? 2U : 1U); Pass++) {
++    Status = Adc5Start (SdamSid, Base, Config);
++    if (EFI_ERROR (Status)) {
++      break;
++    }
++    if (Fresh) {
++      Status = Adc5WaitFresh (SdamSid, Base, Adc5Converted);
++      if (EFI_ERROR (Status)) {
++        break;
++      }
++    } else {
++      for (Poll = 0; Poll < 500; Poll++) {
++        Status = Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_STATUS1), &Value);
++        if (!EFI_ERROR (Status) && ((Value & ADC5_STATUS1_EOC) != 0)) {
++          break;
++        }
++        MicroSecondDelay (1000);
++      }
++      if (Poll == 500) {
++        Status = EFI_TIMEOUT;
++        break;
++      }
++    }
++    Status = Tb710fuPmicRead16 (SdamSid, (UINT16)(Base + ADC5_DATA0), &Sample);
++    if (EFI_ERROR (Status)) {
++      break;
++    }
++    if (!Fresh) {
++      (VOID)Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_EOC_CLR), ADC5_STATUS1_EOC);
++      break;
++    }
++    Status = Adc5PostClear (SdamSid, Base, ADC5_EOC_CLR);
++    if (EFI_ERROR (Status)) {
++      break;
++    }
++    Status = Adc5WaitFresh (SdamSid, Base, Adc5Cleared);
++    if (EFI_ERROR (Status)) {
++      break;
++    }
++    if ((Channel == ADC5_USB_SNS_V_16) && (Sample > 0x70E4U)) {
++      Status = EFI_COMPROMISED_DATA;
++      break;
++    }
++  }
++  if (Fresh) {
++    EFI_STATUS Restore = Adc5RestoreFields (SdamSid, Base, Saved);
++    if (!EFI_ERROR (Status)) {
++      Status = Restore;
++    }
++  }
++  if (!EFI_ERROR (Status)) {
++    *Code = Sample;
++  }
++  return Status;
+ }
+ 
+ STATIC
+ EFI_STATUS
+ Adc5ReadChannel (
+   IN  UINT8   Channel,
++  IN  BOOLEAN Fresh,
+   OUT UINT16  *Code
+   )
+ {
+@@ -232,27 +453,40 @@ Adc5ReadChannel (
+   TargetSid = (UINT8)PcdGet8 (PcdPmicChargerSid);
+   Base      = (UINT16)PcdGet16 (PcdAdc5Base);
+ 
+-  Status = Adc5ReadChannelAt (SdamSid, Base, TargetSid, Channel, Code);
+-  if (EFI_ERROR (Status) && (Base == 0x9000U)) {
+-    Status = Adc5ReadChannelAt (SdamSid, 0x9100U, TargetSid, Channel, Code);
+-  }
++  Status = Adc5ReadChannelAt (SdamSid, Base, TargetSid, Channel, Fresh, Code);
++  // Never touch SDAM1 (0x9100 thermal monitor): SDAM0 only.
+   return Status;
+ }
+ 
++/** ADC5 Gen3 code -> microvolts, per qcom_vadc_scale_hw_calib_current():
++ *  vref = 1875 mV, full_scale_code_volt = 0x70E4 (28900).
++**/
 +STATIC
 +UINT32
 +AdcCodeToMicrovolts (
@@ -26779,69 +27310,287 @@ index 67c607c..5b0f121 100644
 +  return (UINT32)(((UINT64)Raw * 1875000ULL) / 0x70E4ULL);
 +}
 +
-+/** Read USB input power (mW) from PM8550B ADC5 (matches main branch logic):
-+ *  IIN_SMB (0x19) prescale = 1280/4100; USB_SNS_V_16 (0x11) divided by 16. */
-+STATIC UINT32  mLastValidPowerMw = 0;
-+
+ /**
+-  ADC 原始码 -> 毫伏。PM8550B VBAT_SNS 预分压 1/6，15 位满量程 0x8000 (1.875 V)。
++  VBAT ADC5 Gen3 code -> mV：1/3 分压、0x70E4(28900) 满量程码。
++  与 Linux qcom-spmi-adc5-gen3 驱动 VBAT_SNS_QBG (prescale_index=1 -> {1,3}) 一致。
++  （上游 PR #6 测试断言 AdcCodeToMicrovolts(20552)*3/1000 == 4000 即本公式。）
+ **/
+ STATIC
+ UINT32
+-AdcCodeToMillivolts (
+-  IN UINT16 Code
++VbatCodeToMillivolts (
++  IN UINT16  Code
+   )
+ {
+-  return (UINT32)(((UINT64)Code * 1875U * 6U) / 32768U);
++  return (UINT32)(((UINT64)Code * 1875ULL * 3ULL) / 28900ULL);
+ }
+ 
+ /**
+-  读电池电压（毫伏）。
++  读电池电压（毫伏）：Fresh=TRUE 双转换。优先 QBG(0x8F)，失败再试 CHGR(0x94)，
++  每次独立按 1S 硅碳电池合理区间 2800..4650 mV 校验，不把单次失败扩散成整组不可用。
+ **/
+ STATIC
+ EFI_STATUS
+@@ -260,30 +494,94 @@ ReadBatteryVoltage (
+   OUT UINT32 *VoltageMv
+   )
+ {
+-  EFI_STATUS  Status;
++  STATIC CONST UINT8  Chans[] = { ADC5_VBAT_QBG, ADC5_VBAT_CHGR };
++  UINTN       Index;
+   UINT16      Raw;
+-  UINT32      Code;
+   UINT32      Millivolts;
++  EFI_STATUS  Status  = EFI_DEVICE_ERROR;
+ 
+-  // 先试充电器侧 VBAT_SNS（0x94），失败再试电量计侧（0x8F）
+-  Status = Adc5ReadChannel (ADC5_VBAT_CHGR, &Raw);
+-  if (EFI_ERROR (Status) || (Raw == 0) || (Raw == 0xFFFF)) {
+-    Status = Adc5ReadChannel (ADC5_VBAT_QBG, &Raw);
+-  }
+-  if (EFI_ERROR (Status)) {
+-    return Status;
++  for (Index = 0; Index < ARRAY_SIZE (Chans); Index++) {
++    Status = Adc5ReadChannel (Chans[Index], TRUE, &Raw);
++    if (EFI_ERROR (Status) || (Raw > 0x7FFFU)) {
++      continue;
++    }
++    Millivolts = VbatCodeToMillivolts (Raw);
++    if ((Millivolts >= 2800U) && (Millivolts <= 4650U)) {
++      *VoltageMv = Millivolts;
++      return EFI_SUCCESS;
++    }
++    DEBUG ((DEBUG_WARN, "Tb710fuBattery: ch 0x%x raw 0x%x -> %umV 超出1S合理范围\n", Chans[Index], Raw, Millivolts));
+   }
++  return EFI_ERROR (Status) ? Status : EFI_DEVICE_ERROR;
++}
+ 
+-  Code       = Raw;
+-  Millivolts = AdcCodeToMillivolts (Raw);
++/**
++  读 USB VBUS（USB_SNS_V_16 = 0x11，1/16 分压）：电压微伏 * 16 后换算毫伏。
++  仅当 ADC5 转换真正成功且数值合理时 VbusValid=TRUE；任何错误均 VbusValid=FALSE。
++**/
++STATIC
++VOID
++ReadVbusVoltage (
++  OUT UINT32  *VbusMv,
++  OUT BOOLEAN *Valid
++  )
++{
++  UINT16  Raw;
++  UINT64  Uv;
++  EFI_STATUS  Status;
+ 
+-  if ((Millivolts < 2500U) || (Millivolts > 5200U)) {
+-    DEBUG ((DEBUG_WARN, "Tb710fuBattery: 电压读数 0x%x -> %umV 不合理，按不可读处理\n", Raw, Millivolts));
+-    return EFI_DEVICE_ERROR;
++  *VbusMv = 0U;
++  *Valid  = FALSE;
++  Status  = Adc5ReadChannel (ADC5_USB_SNS_V_16, TRUE, &Raw);
++  if (EFI_ERROR (Status) || (Raw > 0x7FFFU)) {
++    return;
+   }
++  Uv = (UINT64)AdcCodeToMicrovolts (Raw) * 16ULL;
++  *VbusMv = (UINT32)(Uv / 1000ULL);
++  if (*VbusMv <= 30000U) {
++    *Valid = TRUE;
++  }
++}
+ 
+-  *VoltageMv = Millivolts;
+-  return EFI_SUCCESS;
++/**
++  当前 USB 输入功率估算（mW），无粘滞缓存：
++    采用 OnePlus/Linux qcom_vadc_scale_hw_calib_current 官方公式（有符号 INT16）：
++      pin_uv = (s16)Raw * 1875000 / 28900
++      IinUa  = pin_uv * 4100 / 1280   (IIN_SMB prescale_index=12 -> {1280,4100})
++    PowerMw = VbusUv * AbsIinUa / 1e9。仅接受 0.1W..100W 合理区间，否则返回 0 显示 --W。
++    注意：此值只用于显示，绝不参与拔电/在位判定。
++**/
 +STATIC
 +EFI_STATUS
 +ReadChargerPowerMw (
-+  OUT UINT32  *PowerMw
++  OUT UINT32  *PowerMw,
++  IN  UINT32  VbusMv
 +  )
 +{
 +  EFI_STATUS  Status;
 +  UINT16      RawIin;
-+  UINT16      RawVusb;
-+  UINT64      IinUa;
-+  UINT64      VusbUv;
++  INT64       PinUv;
++  INT64       IinUa;
++  UINT64      AbsIinUa;
 +  UINT64      Mw;
 +
-+  *PowerMw = mLastValidPowerMw;
-+  Status = Adc5ReadChannel (ADC5_IIN_SMB, &RawIin);
-+  if (EFI_ERROR (Status) || (RawIin == 0xFFFFU)) {
++  *PowerMw = 0U;
++  if ((VbusMv < 4000U) || (VbusMv > 22000U)) {
 +    return EFI_DEVICE_ERROR;
 +  }
-+  Status = Adc5ReadChannel (ADC5_USB_SNS_V_16, &RawVusb);
-+  if (EFI_ERROR (Status) || (RawVusb == 0xFFFFU)) {
-+    return EFI_DEVICE_ERROR;
++  Status = Adc5ReadChannel (ADC5_IIN_SMB, TRUE, &RawIin);
++  if (EFI_ERROR (Status)) {
++    return Status;
 +  }
-+  IinUa  = ((UINT64)AdcCodeToMicrovolts (RawIin) * 4100ULL) / 1280ULL;
-+  VusbUv = (UINT64)AdcCodeToMicrovolts (RawVusb) * 16ULL;
-+  Mw     = (VusbUv * IinUa) / 1000000000ULL;
-+  if (Mw > 200000ULL) {
-+    return EFI_DEVICE_ERROR;
++  PinUv    = (((INT64)(INT16)RawIin) * 1875000LL) / 28900LL;
++  IinUa    = (PinUv * 4100LL) / 1280LL;
++  AbsIinUa = (IinUa < 0) ? (UINT64)(-IinUa) : (UINT64)IinUa;
++  Mw       = ((UINT64)VbusMv * 1000ULL * AbsIinUa) / 1000000000ULL;
++  if ((Mw >= 100ULL) && (Mw <= 100000ULL)) {
++    *PowerMw = (UINT32)Mw;
++    return EFI_SUCCESS;
 +  }
-+  mLastValidPowerMw = (UINT32)Mw;
-+  *PowerMw = mLastValidPowerMw;
-+  return EFI_SUCCESS;
-+}
-+
++  return EFI_DEVICE_ERROR;
+ }
+ 
  /**
-   读充电状态。
- **/
-@@ -388,6 +437,13 @@ BatteryGetInfo (
-     Info->AdapterPresent = Adapter;
+@@ -354,10 +652,12 @@ BatteryGetInfo (
+   OUT TB710FU_BATTERY_INFO     *Info
+   )
+ {
+-  EFI_STATUS           Status;
++  EFI_STATUS           VbatStatus;
++  EFI_STATUS           RegStatus;
+   UINT32               VoltageMv;
+-  TB710FU_CHARGE_STATE ChargeState;
+-  BOOLEAN              Adapter;
++  TB710FU_CHARGE_STATE RegState = Tb710fuChargeUnknown;
++  BOOLEAN              RegPresent = FALSE;
++  BOOLEAN              VbatOk = FALSE;
+ 
+   if (Info == NULL) {
+     return EFI_INVALID_PARAMETER;
+@@ -365,29 +665,49 @@ BatteryGetInfo (
+ 
+   ZeroMem (Info, sizeof (*Info));
+   Info->ChargeState = Tb710fuChargeUnknown;
+-  Info->Source      = L"SPMI PMIC 充电器块";
++  Info->VbusValid   = FALSE;
++  Info->Source      = L"ADC5 VBUS/VBAT";
+ 
+   if (!mPmicOk) {
+     Info->Source = L"SPMI 不可用";
+     return EFI_NOT_READY;
    }
  
-+  /* Clear cached input power on confirmed adapter removal so a subsequent
-+   * ADC transient failure cannot hold a stale non-zero power value. */
-+  if ((Info->ChargeState == Tb710fuChargeNoAdapter) && !Info->AdapterPresent) {
-+    mLastValidPowerMw = 0;
+-  Status = ReadBatteryVoltage (&VoltageMv);
+-  if (EFI_ERROR (Status)) {
+-    Info->Source = L"电压读取失败";
+-    return EFI_NOT_READY;
+-  }
++  // 1. VBUS 独立读取：决定适配器在位、功率参考与 Vbus* 字段（与 VBAT 解耦）
++  ReadVbusVoltage (&Info->VbusMv, &Info->VbusValid);
++  Info->AdapterPresent = (BOOLEAN)(Info->VbusValid && (Info->VbusMv >= 4000U) && (Info->VbusMv <= 22000U));
+ 
+-  Info->VoltageMv = VoltageMv;
+-  Info->Percent   = VoltageToPercent (VoltageMv);
+-  Info->Estimated = TRUE;
++  // 2. 电池电压独立读取（Fresh=TRUE，正确 1/3 分压公式）
++  VbatStatus = ReadBatteryVoltage (&VoltageMv);
++  if (!EFI_ERROR (VbatStatus)) {
++    Info->VoltageMv = VoltageMv;
++    Info->Percent   = VoltageToPercent (VoltageMv);
++    Info->Estimated = TRUE;
++    VbatOk          = TRUE;
 +  }
-+  (VOID)ReadChargerPowerMw (&Info->PowerMw);
-+
+ 
+-  Status = ReadChargeState (&ChargeState, &Adapter);
+-  if (!EFI_ERROR (Status)) {
+-    Info->ChargeState   = ChargeState;
+-    Info->AdapterPresent = Adapter;
++  // 3. 充电状态：在位与否以 VBUS 为准；VBUS 读失败报 Unknown 而非 NoAdapter
++  if (Info->AdapterPresent) {
++    RegStatus = ReadChargeState (&RegState, &RegPresent);
++    if (!EFI_ERROR (RegStatus) &&
++        ((RegState == Tb710fuChargeCharging) || (RegState == Tb710fuChargeFull) || (RegState == Tb710fuChargeIdle)))
++    {
++      Info->ChargeState = RegState;
++    } else {
++      // SID7:0x1030 在本机 UEFI 读失败时，VBUS >=4V 已证明外部供电在位
++      Info->ChargeState = Tb710fuChargeCharging;
++    }
++    (VOID)ReadChargerPowerMw (&Info->PowerMw, Info->VbusMv);
++  } else if (Info->VbusValid) {
++    Info->ChargeState = Tb710fuChargeNoAdapter;
++  } else {
++    Info->ChargeState = Tb710fuChargeUnknown;
+   }
+ 
++  if (!VbatOk) {
++    Info->Source = Info->VbusValid ? L"电池电压不可读(仅VBUS有效)" : L"电压/VBUS读取失败";
++    return EFI_NOT_READY;
++  }
    return EFI_SUCCESS;
  }
  
+@@ -400,6 +720,9 @@ ChargerGetState (
+   OUT BOOLEAN                  *AdapterPresent
+   )
+ {
++  UINT32   VbusMv = 0;
++  BOOLEAN  Valid  = FALSE;
++
+   if ((State == NULL) || (AdapterPresent == NULL)) {
+     return EFI_INVALID_PARAMETER;
+   }
+@@ -411,7 +734,14 @@ ChargerGetState (
+     return EFI_NOT_READY;
+   }
+ 
+-  return ReadChargeState (State, AdapterPresent);
++  ReadVbusVoltage (&VbusMv, &Valid);
++  if (!Valid) {
++    return EFI_NOT_READY;
++  }
++
++  *AdapterPresent = (BOOLEAN)((VbusMv >= 4000U) && (VbusMv <= 22000U));
++  *State          = *AdapterPresent ? Tb710fuChargeCharging : Tb710fuChargeNoAdapter;
++  return EFI_SUCCESS;
+ }
+ 
+ 
+@@ -473,12 +803,24 @@ BatteryGetDiag (
+     Tb710fuPmicRead8 ((UINT8)PcdGet8 (PcdAdc5Sid), (UINT16)(PcdGet16 (PcdAdc5Base) + ADC5_HS), &Hs);
+     Tb710fuPmicRead8 ((UINT8)PcdGet8 (PcdAdc5Sid), (UINT16)(PcdGet16 (PcdAdc5Base) + ADC5_STATUS1), &St);
+     Len += AsciiSPrint (Text + Len, Capacity - Len, "ADC5 HS=0x%02x STATUS1=0x%02x\r\n", Hs, St);
++    {
++      UINT32  VbusMv = 0;
++      UINT32  Pmw    = 0;
++      BOOLEAN Vv     = FALSE;
++      ReadVbusVoltage (&VbusMv, &Vv);
++      (VOID)ReadChargerPowerMw (&Pmw, Vv ? VbusMv : 0U);
++      if (Len + 128U < Capacity) {
++        Len += AsciiSPrint (Text + Len, Capacity - Len,
++                            "VBUS valid=%u mv=%u (4000..22000=present) pwr=%umW\r\n",
++                            Vv ? 1U : 0U, VbusMv, Pmw);
++      }
++    }
+     for (ChIndex = 0; (ChIndex < ARRAY_SIZE (Chans)) && (Len < Capacity); ChIndex++) {
+-      Status = Adc5ReadChannel (Chans[ChIndex], &Code);
++      Status = Adc5ReadChannel (Chans[ChIndex], TRUE, &Code);
+       if (EFI_ERROR (Status)) {
+         Len += AsciiSPrint (Text + Len, Capacity - Len, "ch 0x%02x: %r\r\n", Chans[ChIndex], Status);
+       } else {
+-        Mv = AdcCodeToMillivolts (Code);
++        Mv = VbatCodeToMillivolts (Code);
+         Len += AsciiSPrint (
+                  Text + Len, Capacity - Len,
+                  "ch 0x%02x: code=0x%04x -> %umV\r\n",
 diff --git a/Platform/Lenovo/tb710fuPkg/Include/Protocol/Tb710fuBattery.h b/Platform/Lenovo/tb710fuPkg/Include/Protocol/Tb710fuBattery.h
-index a7ef588..31a652c 100644
+index a7ef588..14ffb43 100644
 --- a/Platform/Lenovo/tb710fuPkg/Include/Protocol/Tb710fuBattery.h
 +++ b/Platform/Lenovo/tb710fuPkg/Include/Protocol/Tb710fuBattery.h
-@@ -30,6 +30,7 @@ typedef struct {
+@@ -30,6 +30,11 @@ typedef struct {
    TB710FU_CHARGE_STATE  ChargeState;
    BOOLEAN               AdapterPresent;
    CONST CHAR16          *Source;      // 数据来源描述，用于诊断
-+  UINT32                PowerMw;         // USB input power mW (appended at end: original offsets unchanged)
++  // 以下字段追加在结构体末尾，原有字段偏移全部不变。
++  // 每次 GetInfo 调用都会刷新（即使返回 EFI_NOT_READY 表示电池电压失败，也可读取 Vbus* 字段）：
++  UINT32                PowerMw;      // 当前 USB 输入功率估算（mW），未知为 0；绝不用作插拔判定
++  UINT32                VbusMv;       // 最新 USB_SNS_V_16 读数（mV），仅当 VbusValid=TRUE 时有效
++  BOOLEAN               VbusValid;    // TRUE=ADC5 VBUS 读取成功；FALSE=超时/权限/总线错误（不等于拔电）
  } TB710FU_BATTERY_INFO;
  
  typedef struct _TB710FU_BATTERY_PROTOCOL TB710FU_BATTERY_PROTOCOL;
