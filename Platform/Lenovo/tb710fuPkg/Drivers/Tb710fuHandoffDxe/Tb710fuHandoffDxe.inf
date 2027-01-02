@@ -1,0 +1,32 @@
+[Defines]
+  INF_VERSION                    = 0x00010006
+  BASE_NAME                      = Tb710fuHandoffDxe
+  FILE_GUID                      = 9A6E1F40-3C2B-4A51-B8D7-2E5F0C1A7B93
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = Tb710fuHandoffDxeEntry
+
+[Sources]
+  Tb710fuHandoffDxe.c
+
+[Packages]
+  tb710fuPkg/tb710fuPkg.dec
+  MdePkg/MdePkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+
+[LibraryClasses]
+  DxeServicesTableLib
+  UefiDriverEntryPoint
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  FdtLib
+  HobLib
+  PrintLib
+  UefiBootServicesTableLib
+
+[Guids]
+  gSiliciumEntryArgHobGuid
+
+[Depex]
+  TRUE

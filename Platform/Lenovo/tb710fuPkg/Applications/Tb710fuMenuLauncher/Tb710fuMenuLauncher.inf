@@ -1,0 +1,44 @@
+## @file
+# TB710FU first-stage menu launcher embedded in boot_a's UEFI FD.
+# FILE_GUID reuses PcdBootManagerMenuFile so BDS launches it automatically;
+# it loads the external menu application \EFI\TB710FU\MENU.EFI from ESP.
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Tb710fuMenuLauncher
+  FILE_GUID                      = EE5BC2DC-67F2-4D95-B1D5-F81B2039D11D
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = UefiMain
+
+[Sources]
+  Tb710fuMenuLauncher.c
+  AArch64/AndroidHandoff.S
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  tb710fuPkg/tb710fuPkg.dec
+
+[LibraryClasses]
+  ArmLib
+  BaseLib
+  CacheMaintenanceLib
+  BaseMemoryLib
+  DevicePathLib
+  FdtLib
+  IoLib
+  MemoryAllocationLib
+  TimerLib
+  PrintLib
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+
+[Protocols]
+  gEfiPartitionInfoProtocolGuid      ## CONSUMES
+  gEfiSimpleFileSystemProtocolGuid   ## CONSUMES
+
+[Depex]
+  TRUE

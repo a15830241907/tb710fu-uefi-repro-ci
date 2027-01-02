@@ -1,0 +1,148 @@
+name: Build TB710FU UEFI (Android + Linux or macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Second OS alongside Android
+        type: choice
+        options: [linux, macos]
+        default: linux
+      ram:
+        description: RAM in GiB
+        type: choice
+        options: ['8', '12']
+        default: '12'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tb710fu-uefi-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Android + ${{ inputs.os }} (esp, ${{ inputs.ram }} GiB)
+    env:
+      TB710FU_OS: ${{ inputs.os }}
+      TB710FU_RAM_GIB: ${{ inputs.ram }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout unixnu-tb710uefi
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout v7.0.1
+        with:
+          path: unixnu-tb710uefi
+          persist-credentials: false
+
+      - name: Check boot intent and A/B retry policy
+        working-directory: unixnu-tb710uefi
+        run: |
+          for test in charger_boot boot_status; do
+            cc -std=c11 -Wall -Wextra -Werror "Scripts/test_${test}.c" -o "$RUNNER_TEMP/$test"
+            "$RUNNER_TEMP/$test"
+          done
+
+      - name: Validate combination
+        run: python3 -B unixnu-tb710uefi/Platform/Lenovo/tb710fuPkg/Tools/boot_profile.py
+
+      - name: Checkout UniXNU/uefi-sheng (Mu-Silicium base)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout v7.0.1
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 66421cb7bb5694843aec8de1ca3d1de4c20cca38
+          submodules: recursive
+          path: Mu-Silicium
+          persist-credentials: false
+
+      - name: Test USB disconnect, ADC5, backlight and one-shot menu return
+        working-directory: unixnu-tb710uefi
+        run: |
+          set -euo pipefail
+          pkg=Platform/Lenovo/tb710fuPkg
+          menu="$pkg/Applications/Tb710fuMenu"
+          inc=../Mu-Silicium/Mu_Basecore/MdePkg/Include
+          for test in charge charge_adc charge_backlight menu_return; do
+            extra=()
+            if [[ "$test" == charge ]]; then
+              extra=("$menu/Tb710fuCharge.c" "$menu/QcomGlink.c" "$menu/QcomSmem.c")
+            fi
+            cc -std=c11 -Wall -Werror -fshort-wchar -DMDEPKG_NDEBUG \
+              -I"$inc" -I"$inc/X64" -I"$pkg/Include" -I"$menu" \
+              "Scripts/test_${test}.c" "${extra[@]}" -o "$RUNNER_TEMP/$test"
+            "$RUNNER_TEMP/$test"
+          done
+
+      - name: Checkout UniXNU/DarwinBoot (32 MiB 16K-aligned)
+        if: inputs.os == 'macos'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout v7.0.1
+        with:
+          repository: UniXNU/DarwinBoot
+          ref: 65b337aa6589121f6cea8305eef38aaa5d839146
+          path: DarwinBoot
+          persist-credentials: false
+
+      - name: Checkout UniXNU/UniXNU (UniXNUPkg)
+        if: inputs.os == 'macos'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout v7.0.1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          path: UniXNU
+          persist-credentials: false
+
+      - name: Install EDK2 + CLANGPDB build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm nasm acpica-tools uuid-dev build-essential python3-venv
+
+      - name: Wire DarwinBootPkg and UniXNUPkg
+        if: inputs.os == 'macos'
+        run: |
+          set -euo pipefail
+          git -C DarwinBoot apply --verbose "$PWD/unixnu-tb710uefi/Patches/0002-darwinboot-lzma-kernel.patch"
+          git -C DarwinBoot apply --verbose "$PWD/unixnu-tb710uefi/Patches/0007-darwinboot-tb710fu-memory.patch"
+          git -C UniXNU apply --verbose "$PWD/unixnu-tb710uefi/Patches/0006-unixnu-selected-xnu.patch"
+          git -C UniXNU apply --verbose "$PWD/unixnu-tb710uefi/Patches/0008-unixnu-private-loader.patch"
+          cp -a DarwinBoot/DarwinBootPkg Mu-Silicium/DarwinBootPkg
+          cp -a UniXNU/package/UniXNUPkg Mu-Silicium/UniXNUPkg
+
+      - name: Test macOS memory handoff and Android dispatch (8 and 12 GiB)
+        if: inputs.os == 'macos'
+        run: |
+          set -euo pipefail
+          python3 -B unixnu-tb710uefi/Scripts/tests/run_memory.py \
+            --edk Mu-Silicium/Mu_Basecore \
+            --driver Mu-Silicium/DarwinBootPkg/Driver \
+            --unixnu Mu-Silicium/UniXNUPkg
+
+      - name: Build BaseTools
+        run: |
+          set -euo pipefail
+          git -C Mu-Silicium/Mu_Basecore apply "$PWD/Mu-Silicium/Resources/MuPatches/Gic-Spurious.patch"
+          make -C Mu-Silicium/Mu_Basecore/BaseTools/Source/C -j"$(nproc)"
+          mkdir -p Mu-Silicium/Conf
+          for f in target.txt tools_def.txt build_rule.txt; do
+            if [ ! -f "Mu-Silicium/Conf/$f" ]; then
+              cp "Mu-Silicium/Mu_Basecore/BaseTools/Conf/${f%.txt}.template" "Mu-Silicium/Conf/$f"
+            fi
+          done
+
+      - name: Build and verify selected firmware
+        run: |
+          set -euo pipefail
+          LLVM_BIN="$(dirname "$(command -v clang)")"
+          export MU_ROOT="$PWD/Mu-Silicium"
+          export LLVM_BIN
+          cd unixnu-tb710uefi
+          bash ./Scripts/build.sh
+
+      - name: Upload selected profile
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact v7.0.2
+        with:
+          name: tb710fu-${{ inputs.os }}-esp-${{ inputs.ram }}gb-${{ github.run_id }}
+          path: unixnu-tb710uefi/Artifacts/${{ inputs.os }}-esp-${{ inputs.ram }}gb/
+          if-no-files-found: error
+          retention-days: 7
